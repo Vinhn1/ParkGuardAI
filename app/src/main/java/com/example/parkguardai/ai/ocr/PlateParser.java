@@ -46,14 +46,25 @@ public final class PlateParser {
 
     @Nullable
     public static Result parse(Text textResult) {
-        if (textResult == null) return null;
+        List<Result> results = parseAll(textResult);
+        return results.isEmpty() ? null : results.get(0);
+    }
+
+    /**
+     * Phân tích tất cả biển số xuất hiện trong kết quả OCR (hỗ trợ nhiều xe trong cùng ảnh),
+     * ghép dòng trên/dưới theo vị trí không gian và loại bỏ trùng lặp.
+     */
+    @NonNull
+    public static List<Result> parseAll(@Nullable Text textResult) {
+        List<Result> results = new ArrayList<>();
+        if (textResult == null) return results;
 
         List<Text.Line> allLines = new ArrayList<>();
         for (Text.TextBlock block : textResult.getTextBlocks()) {
             allLines.addAll(block.getLines());
         }
 
-        // Sắp xếp các dòng theo trục Y (từ trên xuống dưới trong khung ảnh)
+        // Sắp xếp các dòng theo trục Y (từ trên xuống dưới), cùng hàng thì theo trục X
         Collections.sort(allLines, new Comparator<Text.Line>() {
             @Override
             public int compare(Text.Line l1, Text.Line l2) {
@@ -61,79 +72,125 @@ public final class PlateParser {
                 Rect b2 = l2.getBoundingBox();
                 int y1 = b1 != null ? b1.top : 0;
                 int y2 = b2 != null ? b2.top : 0;
-                return Integer.compare(y1, y2);
+                int cmp = Integer.compare(y1, y2);
+                if (cmp != 0) return cmp;
+                int x1 = b1 != null ? b1.left : 0;
+                int x2 = b2 != null ? b2.left : 0;
+                return Integer.compare(x1, x2);
             }
         });
 
-        // =========================================================================
-        // BƯỚC 1: Ưu tiên tìm biển số xe máy 2 dòng Việt Nam (ghép Dòng trên + Dòng dưới)
-        // Dòng trên: Mã tỉnh (2 số) + Sê-ri (1 chữ + 1 số hoặc 2 chữ) -> ví dụ: 48-B1, 59-P1, 29-A1
-        // Dòng dưới: 4 hoặc 5 số đăng ký -> ví dụ: 999.99, 123.45, 8888
-        // =========================================================================
+        boolean[] used = new boolean[allLines.size()];
+        Set<String> seenClean = new HashSet<>();
+
+        // BƯỚC 1: Tìm biển số xe máy 2 dòng Việt Nam, ghép cặp dòng trên/dưới gần nhau nhất
         for (int i = 0; i < allLines.size(); i++) {
+            if (used[i]) continue;
             Text.Line lineTop = allLines.get(i);
             String rawTop = lineTop.getText();
             if (isIgnored(rawTop)) continue;
 
             String correctedTop = correctMotorcycleTop(rawTop);
-            if (correctedTop != null) {
-                // Đã tìm thấy ứng viên dòng trên, tìm dòng dưới tiếp theo
-                for (int j = 0; j < allLines.size(); j++) {
-                    if (i == j) continue;
-                    Text.Line lineBottom = allLines.get(j);
-                    Rect boxTop = lineTop.getBoundingBox();
-                    Rect boxBottom = lineBottom.getBoundingBox();
+            if (correctedTop == null) continue;
 
-                    // Dòng dưới phải nằm phía dưới dòng trên
-                    if (boxTop != null && boxBottom != null && boxBottom.top < boxTop.top) {
-                        continue;
-                    }
+            Rect boxTop = lineTop.getBoundingBox();
+            int bestJ = -1;
+            String bestBottom = null;
+            Rect bestBoxBottom = null;
+            double bestDistSq = Double.MAX_VALUE;
 
-                    String rawBottom = lineBottom.getText();
-                    if (isIgnored(rawBottom)) continue;
+            for (int j = 0; j < allLines.size(); j++) {
+                if (i == j || used[j]) continue;
+                Text.Line lineBottom = allLines.get(j);
+                String rawBottom = lineBottom.getText();
+                if (isIgnored(rawBottom)) continue;
 
-                    String correctedBottom = correctPlateDigits(rawBottom);
-                    if (correctedBottom != null && (correctedBottom.length() == 4 || correctedBottom.length() == 5)) {
-                        Rect combinedBox = null;
-                        if (boxTop != null && boxBottom != null) {
-                            combinedBox = new Rect(
-                                    Math.min(boxTop.left, boxBottom.left),
-                                    Math.min(boxTop.top, boxBottom.top),
-                                    Math.max(boxTop.right, boxBottom.right),
-                                    Math.max(boxTop.bottom, boxBottom.bottom)
-                            );
-                        }
-                        String formatted = formatMotorcyclePlate(correctedTop, correctedBottom);
-                        return new Result(formatted, correctedTop + correctedBottom, combinedBox);
-                    }
+                String correctedBottom = correctPlateDigits(rawBottom);
+                if (correctedBottom == null
+                        || (correctedBottom.length() != 4 && correctedBottom.length() != 5)) {
+                    continue;
+                }
+
+                Rect boxBottom = lineBottom.getBoundingBox();
+                double distSq;
+                if (boxTop != null && boxBottom != null) {
+                    if (boxBottom.centerY() <= boxTop.centerY()) continue;
+                    if (boxBottom.top < boxTop.top - Math.round(boxTop.height() * 0.35f)) continue;
+                    int maxH = Math.max(boxTop.height(), boxBottom.height());
+                    int maxW = Math.max(boxTop.width(), boxBottom.width());
+                    if (boxBottom.top - boxTop.bottom > maxH * 2.5f) continue;
+                    if (Math.abs(boxBottom.centerX() - boxTop.centerX()) > maxW * 1.8f) continue;
+
+                    double dx = boxBottom.centerX() - boxTop.centerX();
+                    double dy = boxBottom.top - boxTop.bottom;
+                    distSq = dx * dx + dy * dy;
+                } else {
+                    distSq = j > i ? (j - i) : (1_000_000.0 + Math.abs(j - i));
+                }
+
+                if (distSq < bestDistSq) {
+                    bestDistSq = distSq;
+                    bestJ = j;
+                    bestBottom = correctedBottom;
+                    bestBoxBottom = boxBottom;
+                }
+            }
+
+            if (bestJ >= 0 && bestBottom != null) {
+                used[i] = true;
+                used[bestJ] = true;
+                Rect combinedBox = combineRects(boxTop, bestBoxBottom);
+                String clean = correctedTop.replaceAll("[^A-Z0-9]", "") + bestBottom;
+                if (seenClean.add(clean)) {
+                    String formatted = formatMotorcyclePlate(correctedTop, bestBottom);
+                    results.add(new Result(formatted, clean, combinedBox));
                 }
             }
         }
 
-        // =========================================================================
         // BƯỚC 2: Tìm biển số 1 dòng (Ô tô hoặc xe máy viết liền một hàng)
-        // Ví dụ: 69A-123.45, 51F-999.99, 48B1-99999
-        // =========================================================================
-        for (Text.Line line : allLines) {
+        for (int i = 0; i < allLines.size(); i++) {
+            if (used[i]) continue;
+            Text.Line line = allLines.get(i);
             String raw = line.getText();
             if (isIgnored(raw)) continue;
 
             Result singleResult = parseSingleLineText(raw, line.getBoundingBox());
-            if (singleResult != null) {
-                return singleResult;
+            if (singleResult != null && seenClean.add(singleResult.cleanPlate)) {
+                used[i] = true;
+                results.add(singleResult);
             }
         }
 
-        // =========================================================================
-        // BƯỚC 3: Phân tích toàn bộ văn bản thô (kể cả dấu xuống dòng \n và khoảng trắng)
-        // =========================================================================
-        String fullRaw = textResult.getText();
-        Result rawResult = parseRawFullText(fullRaw);
-        if (rawResult != null) {
-            return rawResult;
+        // BƯỚC 3: Fallback phân tích toàn bộ văn bản thô nếu chưa tách được dòng
+        if (results.isEmpty()) {
+            Result rawResult = parseRawFullText(textResult.getText());
+            if (rawResult != null) {
+                Rect unionBox = null;
+                for (Text.Line line : allLines) {
+                    if (!isIgnored(line.getText())) {
+                        unionBox = combineRects(unionBox, line.getBoundingBox());
+                    }
+                }
+                if (seenClean.add(rawResult.cleanPlate)) {
+                    results.add(new Result(rawResult.formattedPlate, rawResult.cleanPlate, unionBox));
+                }
+            }
         }
 
-        return null;
+        return results;
+    }
+
+    @Nullable
+    private static Rect combineRects(@Nullable Rect a, @Nullable Rect b) {
+        if (a == null) return b == null ? null : new Rect(b);
+        if (b == null) return new Rect(a);
+        return new Rect(
+                Math.min(a.left, b.left),
+                Math.min(a.top, b.top),
+                Math.max(a.right, b.right),
+                Math.max(a.bottom, b.bottom)
+        );
     }
 
     /**

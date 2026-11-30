@@ -35,7 +35,7 @@ public final class PlateDetector implements AutoCloseable {
 
     private static final float MIN_SCORE = 0.25f;
     private static final float NMS_IOU = 0.45f;
-    private static final int MAX_RESULTS = 3;
+    private static final int MAX_RESULTS = 8;
     private final ByteBuffer modelBuffer;
     private final Interpreter interpreter;
 

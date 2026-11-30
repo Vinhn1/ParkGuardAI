@@ -128,7 +128,7 @@
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:layout_marginStart="6dp"
-                    android:text="Giấy tờ"
+                    android:text="Ảnh xe"
                     android:textColor="@color/text_muted"
                     android:textSize="12sp" />
             </LinearLayout>
@@ -310,17 +310,18 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="16dp"
-                android:text="Tài liệu đối chiếu xác minh"
+                android:text="Ảnh phương tiện xác minh"
                 android:textColor="@color/text_primary"
                 android:textSize="14sp"
                 android:textStyle="bold" />
 
-            <!-- Thẻ Upload 1: Ảnh cà vẹt xe -->
+            <!-- Thẻ Upload 1: Ảnh cà vẹt xe (Đã ẩn theo yêu cầu) -->
             <com.google.android.material.card.MaterialCardView
                 android:id="@+id/cardUploadRegistration"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="8dp"
+                android:visibility="gone"
                 app:cardBackgroundColor="@color/surface_900"
                 app:cardCornerRadius="16dp"
                 app:cardElevation="0dp"

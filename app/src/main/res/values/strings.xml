@@ -165,6 +165,10 @@
     <string name="guard_review_description">Giữ ảnh gốc làm bằng chứng. Kéo khung trên ảnh để cắt vùng biển số.</string>
     <string name="guard_review_crop_accessibility">Kéo khung để chọn vùng biển số cần cắt</string>
     <string name="guard_review_crop">Cắt vùng biển số</string>
+    <string name="guard_review_recrop">Cắt lại vùng biển số (tùy chỉnh)</string>
+    <string name="guard_review_auto_cropped_single">AI đã tự động cắt vùng biển số. Kéo khung nếu cần chỉnh lại.</string>
+    <string name="guard_review_auto_cropped_multi">Hồ sơ vi phạm hàng loạt (%1$d xe) · AI đã tự động cắt %2$d vùng biển số.</string>
+    <string name="guard_review_auto_cropping">AI đang tự động nhận diện và cắt vùng biển số…</string>
     <string name="guard_review_crop_done">Đã lưu ảnh cắt riêng; ảnh gốc vẫn nguyên vẹn.</string>
     <string name="guard_review_crop_failed">Chưa cắt được vùng ảnh. Chọn vùng lớn hơn rồi thử lại.</string>
     <string name="guard_review_plate">Biển số đã rà (để trống nếu không đọc được)</string>
@@ -208,6 +212,12 @@
     <string name="guard_draft_row">Ảnh chụp • %1$s</string>
     <string name="guard_record_row">%1$s • %2$s</string>
     <string name="guard_draft_delete_failed">Chưa xóa được ảnh trên thiết bị.</string>
+    <string name="guard_drafts_section_title">Bản nháp chưa gửi (%1$d)</string>
+    <string name="guard_drafts_delete_all">Xóa tất cả</string>
+    <string name="guard_drafts_delete_all_confirm">Xóa toàn bộ %1$d bản nháp chưa gửi và ảnh tạm trên thiết bị?</string>
+    <string name="guard_draft_continue_submit">Tiếp tục gửi</string>
+    <string name="guard_draft_deleted">Đã xóa bản nháp khỏi thiết bị.</string>
+    <string name="guard_draft_status_unsent">Chưa gửi</string>
     <string name="guard_detail_title">Chi tiết hồ sơ</string>
     <string name="guard_detail_loading">Đang tải hồ sơ từ máy chủ…</string>
     <string name="guard_detail_load_error">Không tải được hồ sơ hoặc bạn không còn quyền xem.</string>

@@ -31,5 +31,16 @@ public class PlateParserTest {
 
         String digits3 = PlateParser.correctPlateDigits("B888");
         assertEquals("8888", digits3);
+
+        String digits4 = PlateParser.correctPlateDigits("363.77");
+        assertEquals("36377", digits4);
+    }
+
+    @Test
+    public void testPlate69D136377_normalizationAndMisreadCorrection() {
+        assertEquals("69-D1", PlateParser.correctMotorcycleTop("69-D1"));
+        assertEquals("69-D1", PlateParser.correctMotorcycleTop("69-01"));
+        assertEquals("69-D1 363.77", PlateParser.normalizePlate("69D136377"));
+        assertEquals("69-D1 363.77", PlateParser.normalizePlate("69-D1\n363.77"));
     }
 }

@@ -15,6 +15,7 @@ public final class GuardDraft {
     public String plate = "";
     public boolean isBatch = false;
     public java.util.List<String> batchPlates = new java.util.ArrayList<>();
+    public java.util.List<float[]> plateBoxes = new java.util.ArrayList<>();
     public String typeCode = "";
     public String note = "";
     public String scopeId = "";

@@ -27,12 +27,15 @@ import java.io.IOException;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.Date;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -59,6 +62,19 @@ public final class ViolationRepository {
                 || (draft.plate.isEmpty() && draft.note.trim().isEmpty())) {
             return Tasks.forException(new IllegalArgumentException("Hồ sơ vi phạm chưa đầy đủ thông tin hoặc thiếu định vị GPS hợp lệ"));
         }
+        List<String> targetPlates = extractTargetPlates(draft);
+        String trimmedNote = draft.note != null ? draft.note.trim() : "";
+        for (String plate : targetPlates) {
+            if (plate.isEmpty()) {
+                if (trimmedNote.length() < 5) {
+                    return Tasks.forException(new IllegalArgumentException(
+                            "Khi chưa có biển số, vui lòng nhập ghi chú ít nhất 5 ký tự."));
+                }
+            } else if (!plate.matches("^[0-9A-Z]{5,12}$")) {
+                return Tasks.forException(new IllegalArgumentException(
+                        "Biển số không hợp lệ (mỗi biển số cần 5–12 ký tự chữ/số)."));
+            }
+        }
         notifyStage(listener, Stage.CHECKING_ACCESS);
         return grants.getSnapshotFromServer(user.getUid()).onSuccessTask(grant -> {
             if (grant.access != FirestoreAccessGrantDataSource.Access.GUARD
@@ -68,7 +84,7 @@ public final class ViolationRepository {
             return uploadOriginal(draft, listener);
         }).onSuccessTask(ignored -> uploadCrop(draft, listener))
                 .onSuccessTask(ignored -> fetchGuardName(user))
-                .onSuccessTask(guardName -> resolveVerifiedOwnerAndSave(draft, guardName, listener))
+                .onSuccessTask(guardName -> resolveVerifiedOwnersAndSave(draft, guardName, listener))
                 .onSuccessTask(id -> {
                     draft.sent = true;
                     try { store.save(draft); }
@@ -122,122 +138,211 @@ public final class ViolationRepository {
     }
 
     /**
+     * Tách danh sách biển số chuẩn hóa từ bản nháp (hỗ trợ cả 1 xe và hàng loạt nhiều xe).
+     */
+    @NonNull
+    public static List<String> extractTargetPlates(@Nullable GuardDraft draft) {
+        Set<String> unique = new LinkedHashSet<>();
+        if (draft != null) {
+            String rawPlate = draft.plate != null ? draft.plate.trim() : "";
+            if (!rawPlate.isEmpty()) {
+                for (String part : rawPlate.replace("•", ",").split("[,\\n]+")) {
+                    String norm = normalizePlate(part);
+                    if (!norm.isEmpty()) unique.add(norm);
+                }
+            }
+            if (unique.isEmpty() && draft.batchPlates != null) {
+                for (String part : draft.batchPlates) {
+                    String norm = normalizePlate(part);
+                    if (!norm.isEmpty()) unique.add(norm);
+                }
+            }
+        }
+        if (unique.isEmpty()) {
+            return Collections.singletonList("");
+        }
+        return new ArrayList<>(unique);
+    }
+
+    /**
+     * Tính mức phạt trên từng phương tiện khi tách hồ sơ hàng loạt.
+     */
+    @NonNull
+    public static String perVehiclePenalty(@Nullable String totalPenalty, int vehicleCount) {
+        if (totalPenalty == null || totalPenalty.trim().isEmpty()) return "";
+        String trimmed = totalPenalty.trim();
+        if (vehicleCount <= 1) return trimmed;
+        String digits = trimmed.replaceAll("[^0-9]", "");
+        if (digits.isEmpty()) return trimmed;
+        try {
+            long amount = Long.parseLong(digits);
+            if (amount > 0 && amount % vehicleCount == 0) {
+                return String.format(Locale.US, "%,d đ", amount / vehicleCount).replace(',', '.');
+            }
+        } catch (NumberFormatException ignored) { }
+        return trimmed;
+    }
+
+    @NonNull
+    private static String truncateNote(@Nullable String note) {
+        if (note == null) return "";
+        return note.length() <= 500 ? note : note.substring(0, 500);
+    }
+
+    /**
+     * Tra cứu chủ xe đã xác minh cho từng biển số trước khi lưu nguyên tử các hồ sơ vi phạm.
+     */
+    private Task<String> resolveVerifiedOwnersAndSave(GuardDraft draft, String guardName,
+                                                       @Nullable StageListener listener) {
+        List<String> targetPlates = extractTargetPlates(draft);
+        List<Task<String>> ownerTasks = new ArrayList<>(targetPlates.size());
+        for (String plateCanonical : targetPlates) {
+            ownerTasks.add(lookupVerifiedOwnerUid(plateCanonical));
+        }
+        return Tasks.whenAllComplete(ownerTasks).onSuccessTask(completed -> {
+            List<String> verifiedOwners = new ArrayList<>(targetPlates.size());
+            for (Task<String> t : ownerTasks) {
+                verifiedOwners.add(t.isSuccessful() ? t.getResult() : null);
+            }
+            return saveRecords(draft, guardName, targetPlates, verifiedOwners, listener);
+        });
+    }
+
+    /**
      * Chỉ gắn ownerUid khi tìm thấy phương tiện đã được Quản trị viên xác minh (APPROVED/VERIFIED),
      * không tự gắn chủ xe cho phương tiện chưa xác minh.
      */
-    private Task<String> resolveVerifiedOwnerAndSave(GuardDraft draft, String guardName,
-                                                     @Nullable StageListener listener) {
-        String plateCanonical = normalizePlate(draft.plate);
-        if (plateCanonical.isEmpty() || draft.isBatch) {
-            return saveRecord(draft, guardName, null, listener);
+    private Task<String> lookupVerifiedOwnerUid(@Nullable String plateCanonical) {
+        if (plateCanonical == null || plateCanonical.isEmpty()) {
+            return Tasks.forResult(null);
         }
-
         return firestore.collection("vehicles")
                 .whereEqualTo("plateCanonical", plateCanonical)
                 .limit(1)
                 .get()
                 .continueWithTask(vTask -> {
                     if (!vTask.isSuccessful() || vTask.getResult() == null || vTask.getResult().isEmpty()) {
-                        return saveRecord(draft, guardName, null, listener);
+                        return Tasks.forResult((String) null);
                     }
                     DocumentSnapshot vDoc = vTask.getResult().getDocuments().get(0);
                     String vehicleId = vDoc.getId();
                     String createdBy = vDoc.getString("createdBy");
                     if (createdBy == null || createdBy.isEmpty()) {
-                        return saveRecord(draft, guardName, null, listener);
+                        return Tasks.forResult((String) null);
                     }
                     return firestore.collection("vehicleVerificationRequests")
                             .whereEqualTo("vehicleId", vehicleId)
                             .limit(5)
                             .get()
-                            .continueWithTask(rTask -> {
-                                String verifiedOwnerUid = null;
+                            .continueWith(rTask -> {
                                 if (rTask.isSuccessful() && rTask.getResult() != null) {
                                     for (DocumentSnapshot rDoc : rTask.getResult().getDocuments()) {
                                         String st = rDoc.getString("status");
                                         if ("APPROVED".equalsIgnoreCase(st) || "VERIFIED".equalsIgnoreCase(st)) {
-                                            verifiedOwnerUid = createdBy;
-                                            break;
+                                            return createdBy;
                                         }
                                     }
                                 }
-                                return saveRecord(draft, guardName, verifiedOwnerUid, listener);
+                                return null;
                             });
-                });
+                })
+                .continueWith(t -> t.isSuccessful() ? t.getResult() : null);
     }
 
-    private Task<String> saveRecord(GuardDraft draft, String guardName,
-                                    @Nullable String verifiedOwnerUid,
-                                    @Nullable StageListener listener) {
+    private Task<String> saveRecords(GuardDraft draft, String guardName,
+                                     List<String> targetPlates,
+                                     List<String> verifiedOwners,
+                                     @Nullable StageListener listener) {
         notifyStage(listener, Stage.SAVING_RECORD);
-        String id = draft.id;
-        DocumentReference record = firestore.collection("violations").document(id);
-        DocumentReference original = record.collection("evidence").document(id + "_primary");
-        DocumentReference crop = record.collection("evidence").document(id + "_crop");
         if (draft.originalUpload == null) {
             return Tasks.forException(new IllegalStateException("Primary image missing"));
         }
 
-        String plateCanonical = normalizePlate(draft.plate);
-        Map<String, Object> data = new HashMap<>();
-        data.put("guardUid", draft.ownerUid);
-        data.put("guardName", guardName);
-        data.put("scopeId", draft.scopeId);
-        data.put("primaryEvidenceId", original.getId());
-        data.put("primaryPublicId", draft.originalUpload.publicId);
-        data.put("primaryEvidenceUrl", draft.originalUpload.secureUrl);
-        data.put("plateFinal", plateCanonical.isEmpty() ? draft.plate.trim() : plateCanonical);
-        data.put("plateCanonical", plateCanonical);
-        data.put("typeCode", draft.typeCode);
-        data.put("typeVersion", 1);
-        data.put("status", "PENDING");
-        data.put("note", draft.note != null ? draft.note : "");
-        data.put("penaltyAmount", draft.penaltyAmount != null ? draft.penaltyAmount : "");
-        if (verifiedOwnerUid != null && !verifiedOwnerUid.isEmpty()) {
-            data.put("ownerUid", verifiedOwnerUid);
-        }
-        data.put("capturedAt", new Date(draft.capturedAtMillis));
-        data.put("locationAt", new Date(draft.locationAtMillis));
-        data.put("latitude", draft.latitude);
-        data.put("longitude", draft.longitude);
-        data.put("locationAccuracy", (double) draft.accuracyMeters);
-        data.put("locationSource", "FUSED_AUTO");
-        data.put("locationStatus", "AUTO_ACCEPTED");
-        data.put("createdAt", FieldValue.serverTimestamp());
-        data.put("schemaVersion", 1);
-
         return Tasks.call(IO, () -> {
-            WriteBatch batch = firestore.batch();
-            batch.set(record, data);
-            batch.set(original, evidenceData(draft, draft.originalUpload,
-                    original.getId(), store.imageFile(id, false)));
+            File originalFile = store.imageFile(draft.id, false);
+            String originalSha = sha256(originalFile);
+            long originalSize = originalFile.length();
+
+            boolean hasCrop = false;
+            String cropSha = null;
+            long cropSize = 0L;
             if (draft.cropUpload != null) {
-                File cropFile = store.imageFile(id, true);
+                File cropFile = store.imageFile(draft.id, true);
                 if (cropFile.exists()) {
-                    batch.set(crop, evidenceData(draft, draft.cropUpload,
-                            crop.getId(), cropFile));
+                    hasCrop = true;
+                    cropSha = sha256(cropFile);
+                    cropSize = cropFile.length();
                 }
             }
-            if (verifiedOwnerUid != null && !verifiedOwnerUid.isEmpty()) {
-                DocumentReference notifRef = firestore.collection("notifications").document();
-                Map<String, Object> notif = new HashMap<>();
-                notif.put("recipientUid", verifiedOwnerUid);
-                notif.put("title", "Ghi nhận vi phạm mới");
-                notif.put("message", "Phương tiện " + draft.plate + " vừa bị ghi nhận vi phạm tại " + draft.scopeId
-                        + ". Bạn có thể xem bằng chứng và gửi khiếu nại.");
-                notif.put("type", "VIOLATION");
-                notif.put("read", false);
-                notif.put("requiresAction", false);
-                notif.put("relatedViolationId", id);
-                notif.put("createdAt", FieldValue.serverTimestamp());
-                batch.set(notifRef, notif);
+
+            String unitPenalty = perVehiclePenalty(draft.penaltyAmount, targetPlates.size());
+            String safeNote = truncateNote(draft.note);
+            WriteBatch batch = firestore.batch();
+
+            for (int i = 0; i < targetPlates.size(); i++) {
+                String docId = (i == 0) ? draft.id : (draft.id + "_" + (i + 1));
+                String plateCanonical = targetPlates.get(i);
+                String verifiedOwnerUid = verifiedOwners.get(i);
+
+                DocumentReference record = firestore.collection("violations").document(docId);
+                DocumentReference original = record.collection("evidence").document(docId + "_primary");
+                DocumentReference crop = record.collection("evidence").document(docId + "_crop");
+
+                Map<String, Object> data = new HashMap<>();
+                data.put("guardUid", draft.ownerUid);
+                data.put("guardName", guardName);
+                data.put("scopeId", draft.scopeId);
+                data.put("primaryEvidenceId", original.getId());
+                data.put("primaryPublicId", draft.originalUpload.publicId);
+                data.put("primaryEvidenceUrl", draft.originalUpload.secureUrl);
+                data.put("plateFinal", plateCanonical);
+                data.put("plateCanonical", plateCanonical);
+                data.put("typeCode", draft.typeCode);
+                data.put("typeVersion", 1);
+                data.put("status", "PENDING");
+                data.put("note", safeNote);
+                data.put("penaltyAmount", unitPenalty);
+                if (verifiedOwnerUid != null && !verifiedOwnerUid.isEmpty()) {
+                    data.put("ownerUid", verifiedOwnerUid);
+                }
+                data.put("capturedAt", new Date(draft.capturedAtMillis));
+                data.put("locationAt", new Date(draft.locationAtMillis));
+                data.put("latitude", draft.latitude);
+                data.put("longitude", draft.longitude);
+                data.put("locationAccuracy", (double) draft.accuracyMeters);
+                data.put("locationSource", "FUSED_AUTO");
+                data.put("locationStatus", "AUTO_ACCEPTED");
+                data.put("createdAt", FieldValue.serverTimestamp());
+                data.put("schemaVersion", 1);
+
+                batch.set(record, data);
+                batch.set(original, evidenceData(draft, docId, draft.originalUpload,
+                        original.getId(), originalSha, originalSize));
+                if (hasCrop) {
+                    batch.set(crop, evidenceData(draft, docId, draft.cropUpload,
+                            crop.getId(), cropSha, cropSize));
+                }
+                if (verifiedOwnerUid != null && !verifiedOwnerUid.isEmpty()) {
+                    DocumentReference notifRef = firestore.collection("notifications").document();
+                    Map<String, Object> notif = new HashMap<>();
+                    notif.put("recipientUid", verifiedOwnerUid);
+                    notif.put("title", "Ghi nhận vi phạm mới");
+                    notif.put("message", "Phương tiện " + plateCanonical + " vừa bị ghi nhận vi phạm tại " + draft.scopeId
+                            + ". Bạn có thể xem bằng chứng và gửi khiếu nại.");
+                    notif.put("type", "VIOLATION");
+                    notif.put("read", false);
+                    notif.put("requiresAction", false);
+                    notif.put("relatedViolationId", docId);
+                    notif.put("createdAt", FieldValue.serverTimestamp());
+                    batch.set(notifRef, notif);
+                }
             }
             return batch;
         }).onSuccessTask(WriteBatch::commit).continueWithTask(task -> {
             if (!task.isSuccessful()) {
                 throw task.getException() != null ? task.getException() : new IllegalStateException("Commit failed");
             }
-            return confirmRecord(record, draft);
+            return confirmRecord(firestore.collection("violations").document(draft.id), draft);
         });
     }
 
@@ -286,11 +391,11 @@ public final class ViolationRepository {
         });
     }
 
-    private Map<String, Object> evidenceData(GuardDraft draft, EvidenceImage image,
-                                             String evidenceId, File file) throws IOException {
+    private Map<String, Object> evidenceData(GuardDraft draft, String docId, EvidenceImage image,
+                                             String evidenceId, String sha256Hex, long sizeBytes) {
         Map<String, Object> data = new HashMap<>();
         data.put("id", evidenceId);
-        data.put("violationId", draft.id);
+        data.put("violationId", docId);
         data.put("createdBy", draft.ownerUid);
         data.put("secureUrl", image.secureUrl);
         data.put("publicId", image.publicId);
@@ -306,10 +411,10 @@ public final class ViolationRepository {
             data.put("locationSource", "FUSED_AUTO");
             data.put("locationStatus", "AUTO_ACCEPTED");
         }
-        data.put("sha256", sha256(file));
+        data.put("sha256", sha256Hex);
         data.put("mimeType", "image/jpeg");
-        data.put("sizeBytes", file.length());
-        data.put("sourceEvidenceId", image.isPrimary ? "" : draft.id + "_primary");
+        data.put("sizeBytes", sizeBytes);
+        data.put("sourceEvidenceId", image.isPrimary ? "" : docId + "_primary");
         data.put("schemaVersion", 1);
         return data;
     }

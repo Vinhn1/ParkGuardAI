@@ -29,6 +29,7 @@ import org.maplibre.android.geometry.LatLng;
 import org.maplibre.android.maps.MapLibreMap;
 
 import java.text.DateFormat;
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.HashMap;
@@ -47,6 +48,7 @@ public final class GuardMapFragment extends Fragment {
     private MapLibreMap map;
     private final List<ViolationRecord> allRecords = new ArrayList<>();
     private final Map<Long, String> markerRecordIds = new HashMap<>();
+    private final Map<Long, ViolationRecord> markerRecords = new HashMap<>();
     private boolean styleReady;
     private boolean tileError;
     private boolean satelliteMode = false;
@@ -94,9 +96,22 @@ public final class GuardMapFragment extends Fragment {
             map.setMinZoomPreference(CampusMapHelper.MIN_ZOOM);
             map.setMaxZoomPreference(CampusMapHelper.MAX_ZOOM);
             map.setOnMarkerClickListener(marker -> {
+                ViolationRecord selected = markerRecords.get(marker.getId());
+                if (selected != null) {
+                    showSelectedMarkerBanner(selected);
+                    return false;
+                }
                 String recordId = markerRecordIds.get(marker.getId());
                 if (recordId != null) openRecord(recordId);
                 return true;
+            });
+            map.setOnInfoWindowClickListener(marker -> {
+                ViolationRecord selected = markerRecords.get(marker.getId());
+                if (selected != null) {
+                    openRecord(selected.getId());
+                    return true;
+                }
+                return false;
             });
             map.setStyle(CampusMapHelper.buildCampusStyle(), style -> {
                 if (binding == null) return;
@@ -139,6 +154,7 @@ public final class GuardMapFragment extends Fragment {
 
         binding.recordsContainer.removeAllViews();
         markerRecordIds.clear();
+        markerRecords.clear();
         if (map != null && styleReady) {
             map.clear();
             CampusMapHelper.drawCampusPerimeter(map);
@@ -163,17 +179,14 @@ public final class GuardMapFragment extends Fragment {
                 latestRecordId = record.getId();
             }
 
-            String plate = record.getPlateFinal();
-            String displayPlate = (plate == null || plate.isEmpty())
-                    ? getString(R.string.guard_map_unknown_plate) : plate;
-            Date captured = record.getCapturedAt();
-            String timeStr = captured == null ? "" : DateFormat.getTimeInstance(
-                    DateFormat.SHORT, new Locale("vi", "VN")).format(captured);
+            String displayPlate = displayPlate(record);
+            String dateTimeStr = formatViolationDateTime(record);
+            String scope = scopeLabel(record);
             double accVal = accuracy != null ? accuracy : 0d;
 
             // Thẻ nút cuộn ngang bên dưới bản đồ
             MaterialButton chipBtn = new MaterialButton(requireContext());
-            chipBtn.setText(String.format(Locale.US, "%s · %s (%.0fm)", displayPlate, timeStr, accVal));
+            chipBtn.setText(String.format(Locale.US, "%s · %s (%.0fm)", displayPlate, dateTimeStr, accVal));
             chipBtn.setTextSize(12f);
             chipBtn.setBackgroundTintList(ColorStateList.valueOf(
                     ContextCompat.getColor(requireContext(), R.color.surface_900)));
@@ -201,20 +214,16 @@ public final class GuardMapFragment extends Fragment {
                 Marker marker = map.addMarker(new MarkerOptions()
                         .position(position)
                         .icon(alertIcon)
-                        .title(displayPlate));
+                        .title(displayPlate)
+                        .snippet("Thời gian: " + dateTimeStr + "\n" + scope));
                 markerRecordIds.put(marker.getId(), record.getId());
+                markerRecords.put(marker.getId(), record);
             }
         }
 
         binding.tvMapViolationCount.setText(visible + " điểm vi phạm");
         if (latest != null) {
-            binding.cardLiveViolationBanner.setVisibility(View.VISIBLE);
-            String latestPlate = latest.getPlateFinal() != null && !latest.getPlateFinal().isEmpty()
-                    ? latest.getPlateFinal() : getString(R.string.guard_map_unknown_plate);
-            String scope = latest.getScopeId() != null && !latest.getScopeId().isEmpty()
-                    ? latest.getScopeId() : CampusMapHelper.CAMPUS_NAME;
-            binding.tvLiveViolationTitle.setText("Cảnh báo vi phạm: " + latestPlate);
-            binding.tvLiveViolationSubtitle.setText(scope + " · Chạm biểu tượng trên bản đồ để xem chi tiết");
+            showSelectedMarkerBanner(latest);
         } else {
             binding.cardLiveViolationBanner.setVisibility(View.GONE);
             latestRecordId = null;
@@ -234,6 +243,38 @@ public final class GuardMapFragment extends Fragment {
                     .zoom(CampusMapHelper.DEFAULT_ZOOM)
                     .build());
         }
+    }
+
+    private void showSelectedMarkerBanner(@NonNull ViolationRecord record) {
+        if (binding == null || !isAdded()) return;
+        latestRecordId = record.getId();
+        String plate = displayPlate(record);
+        String dateTimeStr = formatViolationDateTime(record);
+        String scope = scopeLabel(record);
+        binding.cardLiveViolationBanner.setVisibility(View.VISIBLE);
+        binding.tvLiveViolationTitle.setText("Vi phạm: " + plate);
+        binding.tvLiveViolationSubtitle.setText(
+                "Thời gian: " + dateTimeStr + " · " + scope + "\nChạm thẻ này để xem chi tiết");
+    }
+
+    @NonNull
+    private String displayPlate(@NonNull ViolationRecord record) {
+        String plate = record.getPlateFinal();
+        return (plate == null || plate.trim().isEmpty())
+                ? getString(R.string.guard_map_unknown_plate) : plate.trim();
+    }
+
+    @NonNull
+    private String scopeLabel(@NonNull ViolationRecord record) {
+        String scope = record.getScopeId();
+        return (scope != null && !scope.trim().isEmpty()) ? scope.trim() : CampusMapHelper.CAMPUS_NAME;
+    }
+
+    @NonNull
+    private String formatViolationDateTime(@NonNull ViolationRecord record) {
+        Date timestamp = record.getCapturedAt() != null ? record.getCapturedAt() : record.getCreatedAt();
+        if (timestamp == null) return "Chưa rõ thời gian";
+        return new SimpleDateFormat("dd/MM/yyyy HH:mm", new Locale("vi", "VN")).format(timestamp);
     }
 
     private void openRecord(@Nullable String id) {
@@ -283,6 +324,7 @@ public final class GuardMapFragment extends Fragment {
         map = null;
         styleReady = false;
         markerRecordIds.clear();
+        markerRecords.clear();
         binding = null;
         super.onDestroyView();
     }

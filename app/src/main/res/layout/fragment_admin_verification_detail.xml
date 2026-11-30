@@ -77,11 +77,12 @@
                 </LinearLayout>
             </com.google.android.material.card.MaterialCardView>
 
-            <!-- Card Đối chiếu Cà vẹt xe -->
+            <!-- Card Đối chiếu Cà vẹt xe (Đã ẩn theo yêu cầu) -->
             <com.google.android.material.card.MaterialCardView
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="@dimen/pg_space_medium"
+                android:visibility="gone"
                 app:cardBackgroundColor="@color/bg_navy_900"
                 app:cardCornerRadius="20dp"
                 app:strokeColor="@color/pg_outline"

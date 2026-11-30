@@ -61,6 +61,54 @@
             android:layout_height="wrap_content"
             android:orientation="vertical">
 
+            <!-- Khu vực Bản nháp chưa gửi lưu trên thiết bị (Hiển thị khi có bản nháp) -->
+            <LinearLayout
+                android:id="@+id/layoutDraftsSection"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:layout_marginBottom="14dp"
+                android:orientation="vertical"
+                android:visibility="gone">
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <TextView
+                        android:id="@+id/tvDraftsSectionTitle"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:textAppearance="@style/TextAppearance.Material3.TitleSmall"
+                        android:textColor="@color/accent_amber"
+                        android:textStyle="bold"
+                        tools:text="Bản nháp chưa gửi (2)" />
+
+                    <TextView
+                        android:id="@+id/btnDeleteAllDrafts"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:paddingHorizontal="10dp"
+                        android:paddingVertical="4dp"
+                        android:text="@string/guard_drafts_delete_all"
+                        android:textAppearance="@style/TextAppearance.Material3.LabelMedium"
+                        android:textColor="@color/error_red"
+                        android:textStyle="bold" />
+                </LinearLayout>
+
+                <LinearLayout
+                    android:id="@+id/layoutDraftItems"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:orientation="vertical" />
+            </LinearLayout>
+
             <!-- 3 Filter Tabs: Hôm nay / Hôm qua / 7 ngày -->
             <LinearLayout
                 android:layout_width="match_parent"

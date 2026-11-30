@@ -157,26 +157,6 @@ public class AdminVerificationDetailFragment extends Fragment {
                 + "• Thời điểm gửi: " + (!req.submissionDate.isEmpty() ? req.submissionDate : "Chưa rõ")
                 + (!req.reason.isEmpty() ? "\n• Lý do / Ghi chú: " + req.reason : "");
         binding.textDetailInfo.setText(detailText);
-
-        if (!TextUtils.isEmpty(req.registrationCardUrl)) {
-            binding.textDetailCardOverlay.setText("Ảnh cà vẹt xe • Biển số " + req.plateNumber);
-            String url = req.registrationCardUrl;
-            imageIo.execute(() -> {
-                try {
-                    Bitmap bmp = imageLoader.loadPreview(url);
-                    Activity act = getActivity();
-                    if (act != null) {
-                        act.runOnUiThread(() -> {
-                            if (binding != null) {
-                                binding.imgRegistrationCard.setImageBitmap(bmp);
-                            }
-                        });
-                    }
-                } catch (Exception ignored) { }
-            });
-        } else {
-            binding.textDetailCardOverlay.setText("Hồ sơ đăng ký tự khai (chưa đính kèm ảnh cà vẹt)\nBiển số " + req.plateNumber);
-        }
     }
 
     @Override

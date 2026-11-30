@@ -217,14 +217,15 @@
                         </LinearLayout>
                     </com.google.android.material.card.MaterialCardView>
 
-                    <!-- Khung Ngắm 1: Chế độ Quét 1 Xe (Viewfinder Reticle tập trung biển số) -->
+                    <!-- Khung Ngắm 1: Chế độ Quét 1 Xe (Đã ẩn khung mặc định theo yêu cầu) -->
                     <LinearLayout
                         android:id="@+id/viewfinderSingle"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
                         android:layout_gravity="center"
                         android:gravity="center"
-                        android:orientation="vertical">
+                        android:orientation="vertical"
+                        android:visibility="gone">
 
                         <FrameLayout
                             android:layout_width="260dp"

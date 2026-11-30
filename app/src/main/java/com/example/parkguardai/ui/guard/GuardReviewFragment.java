@@ -12,6 +12,7 @@ import android.view.LayoutInflater;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.ArrayAdapter;
+import android.widget.Toast;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
@@ -35,6 +36,7 @@ import com.example.parkguardai.databinding.BottomSheetViolationTypeBinding;
 import com.example.parkguardai.databinding.DialogLeaveDraftBinding;
 import com.example.parkguardai.databinding.DialogUploadProgressBinding;
 import com.example.parkguardai.databinding.DialogSaveSuccessBinding;
+import com.google.android.gms.tasks.Tasks;
 import com.google.android.material.bottomsheet.BottomSheetDialog;
 import com.google.android.material.dialog.MaterialAlertDialogBuilder;
 import com.google.android.material.snackbar.Snackbar;
@@ -46,6 +48,7 @@ import java.io.IOException;
 import java.text.DateFormat;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Date;
 import java.util.List;
 import java.util.Locale;
@@ -160,10 +163,9 @@ public final class GuardReviewFragment extends Fragment {
                     throw new IOException("Primary photo file not found");
                 }
                 Bitmap loaded = new GuardImageProcessor().loadPreview(originalFile);
-                BitmapFactory.Options options = new BitmapFactory.Options();
-                options.inSampleSize = 2;
-                Bitmap crop = draft.cropName.isEmpty() ? null : BitmapFactory.decodeFile(
-                        store.imageFile(draft.id, true).getAbsolutePath(), options);
+                File cropFile = draft.cropName.isEmpty() ? null : store.imageFile(draft.id, true);
+                Bitmap crop = (cropFile != null && cropFile.exists())
+                        ? BitmapFactory.decodeFile(cropFile.getAbsolutePath()) : null;
                 activity.runOnUiThread(() -> {
                     if (binding == null) return;
                     preview = loaded;
@@ -172,10 +174,27 @@ public final class GuardReviewFragment extends Fragment {
                     if (crop != null) {
                         binding.cropPreview.setImageBitmap(crop);
                         binding.cropPreview.setVisibility(View.VISIBLE);
+                        binding.cropButton.setText(R.string.guard_review_recrop);
                     }
                     binding.cropButton.setEnabled(draft.originalUpload == null && draft.cropUpload == null);
-                    // Chỉ gợi ý khi hồ sơ chưa có biển số đã rà; bản nháp cũ giữ nguyên giá trị bảo vệ nhập.
-                    if (draft.plate.isEmpty()) suggestPlate(loaded);
+
+                    if (draft.plateBoxes != null && !draft.plateBoxes.isEmpty()) {
+                        List<RectF> pixelBoxes = new ArrayList<>();
+                        for (float[] norm : draft.plateBoxes) {
+                            pixelBoxes.add(GuardImageProcessor.fromNormalizedBox(
+                                    norm, loaded.getWidth(), loaded.getHeight()));
+                        }
+                        showSelections(pixelBoxes, loaded);
+                        if (crop != null) {
+                            showAutoCropSuccessHint(pixelBoxes.size());
+                        }
+                    }
+
+                    boolean needsAutoCrop = crop == null
+                            || draft.plateBoxes == null || draft.plateBoxes.isEmpty();
+                    if (draft.plate.isEmpty() || needsAutoCrop) {
+                        autoDetectAndCropPlates(loaded);
+                    }
                 });
             } catch (IOException failure) {
                 activity.runOnUiThread(() -> {
@@ -187,6 +206,17 @@ public final class GuardReviewFragment extends Fragment {
                 });
             }
         });
+    }
+
+    private void showAutoCropSuccessHint(int boxCount) {
+        if (binding == null || draft == null) return;
+        if (draft.isBatch) {
+            int vehicleCount = (draft.batchPlates != null && !draft.batchPlates.isEmpty())
+                    ? draft.batchPlates.size() : boxCount;
+            showPlateHint(getString(R.string.guard_review_auto_cropped_multi, vehicleCount, boxCount));
+        } else {
+            showPlateHint(getString(R.string.guard_review_auto_cropped_single));
+        }
     }
 
     private void crop() {
@@ -211,27 +241,37 @@ public final class GuardReviewFragment extends Fragment {
                 File output = store.imageFile(draft.id, true);
                 new GuardImageProcessor().saveCrop(preview, imageRect, output);
                 draft.cropName = output.getName();
+                List<float[]> manualBox = new ArrayList<>(1);
+                manualBox.add(new float[]{
+                        clamp01(imageRect.left),
+                        clamp01(imageRect.top),
+                        clamp01(imageRect.right),
+                        clamp01(imageRect.bottom)
+                });
+                draft.plateBoxes = manualBox;
                 store.save(draft);
-                BitmapFactory.Options small = new BitmapFactory.Options();
-                small.inSampleSize = 2;
-                Bitmap crop = BitmapFactory.decodeFile(output.getAbsolutePath(), small);
-                Bitmap ocrSource = BitmapFactory.decodeFile(output.getAbsolutePath());
+                Bitmap crop = BitmapFactory.decodeFile(output.getAbsolutePath());
                 activity.runOnUiThread(() -> {
                     if (binding == null) return;
-                    binding.cropPreview.setImageBitmap(crop);
-                    binding.cropPreview.setVisibility(View.VISIBLE);
-                    binding.locationText.setText(R.string.guard_review_crop_done);
+                    if (crop != null) {
+                        binding.cropPreview.setImageBitmap(crop);
+                        binding.cropPreview.setVisibility(View.VISIBLE);
+                    }
+                    binding.cropButton.setText(R.string.guard_review_recrop);
+                    showPlateHint(getString(R.string.guard_review_crop_done));
                     binding.cropButton.setEnabled(true);
                     cropping = false;
                     binding.continueButton.setEnabled(scopes != null && !scopes.isEmpty()
                             && draft.locationAccepted);
-                    // Bảo vệ đã chỉnh khung: đọc lại chữ trên vùng mới.
-                    readPlate(ocrSource, ++aiVersion);
+                    // Bảo vệ đã chỉnh khung: nếu là hồ sơ 1 xe, đọc lại chữ trên vùng mới.
+                    if (!draft.isBatch) {
+                        readPlate(crop, ++aiVersion);
+                    }
                 });
             } catch (IOException failure) {
                 activity.runOnUiThread(() -> {
                     if (binding == null) return;
-                    binding.locationText.setText(R.string.guard_review_crop_failed);
+                    showPlateHint(getString(R.string.guard_review_crop_failed));
                     binding.cropButton.setEnabled(true);
                     cropping = false;
                     binding.continueButton.setEnabled(scopes != null && !scopes.isEmpty()
@@ -241,36 +281,114 @@ public final class GuardReviewFragment extends Fragment {
         });
     }
 
-    /** Tìm vùng biển số trên ảnh chính ở luồng nền, đặt khung cắt theo gợi ý rồi OCR. */
-    private void suggestPlate(Bitmap image) {
+    /**
+     * Tự động phát hiện 1 hoặc nhiều vùng biển số trên ảnh gốc, đặt khung chọn khớp vùng biển số
+     * và tự động cắt + lưu ảnh xem trước mà không cần bảo vệ kéo khung thủ công.
+     */
+    private void autoDetectAndCropPlates(Bitmap image) {
         int version = ++aiVersion;
-        showPlateHint(getString(R.string.guard_review_ai_detecting));
+        if (binding != null && (draft.plate.isEmpty()
+                || binding.cropPreview.getVisibility() != View.VISIBLE)) {
+            showPlateHint(getString(R.string.guard_review_auto_cropping));
+        }
+        final String targetClean = currentPlateInput();
+        final boolean isBatchDraft = draft != null && draft.isBatch;
+        final boolean canModifyFiles = draft != null && draft.originalUpload == null && draft.cropUpload == null;
         Activity activity = requireActivity();
         Context appContext = requireContext().getApplicationContext();
+
         io.execute(() -> {
-            RectF box = null;
-            Bitmap plateCrop = null;
+            List<RectF> pixelBoxes = new ArrayList<>();
+            List<float[]> normBoxes = new ArrayList<>();
+            Bitmap resultCrop = null;
+
             try {
                 if (detector == null) detector = new PlateDetector(appContext);
                 List<PlateDetector.Detection> found = detector.detect(image);
-                if (!found.isEmpty()) {
-                    box = found.get(0).box;
-                    plateCrop = cropWithPadding(image, box);
+
+                if (isBatchDraft && !found.isEmpty()) {
+                    List<Bitmap> cropBitmaps = new ArrayList<>();
+                    for (PlateDetector.Detection d : found) {
+                        RectF padded = GuardImageProcessor.expandBox(
+                                d.box, image.getWidth(), image.getHeight(), 0.12f, 0.16f);
+                        Bitmap cropBmp = GuardImageProcessor.cropBox(image, padded);
+                        if (cropBmp != null) {
+                            pixelBoxes.add(padded);
+                            normBoxes.add(GuardImageProcessor.toNormalizedBox(
+                                    padded, image.getWidth(), image.getHeight()));
+                            cropBitmaps.add(cropBmp);
+                        }
+                    }
+                    resultCrop = GuardImageProcessor.buildPlateStripBitmap(cropBitmaps);
+                    for (Bitmap b : cropBitmaps) {
+                        if (b != null && !b.isRecycled()) b.recycle();
+                    }
+                } else if (!found.isEmpty()) {
+                    PlateDetector.Detection chosen = found.get(0);
+                    if (found.size() > 1 && !targetClean.isEmpty() && textReader != null) {
+                        for (PlateDetector.Detection d : found) {
+                            RectF candidateRect = GuardImageProcessor.expandBox(
+                                    d.box, image.getWidth(), image.getHeight(), 0.12f, 0.16f);
+                            Bitmap candidateCrop = GuardImageProcessor.cropBox(image, candidateRect);
+                            if (candidateCrop == null) continue;
+                            Bitmap prepared = GuardImageProcessor.prepareForOcr(candidateCrop);
+                            try {
+                                com.google.mlkit.vision.text.Text txt = Tasks.await(textReader.read(prepared));
+                                PlateParser.Result parsed = PlateParser.parse(txt);
+                                if (parsed != null) {
+                                    String clean = parsed.formattedPlate.toUpperCase(Locale.ROOT)
+                                            .replaceAll("[\\s.\\-]", "");
+                                    if (targetClean.equals(clean)) {
+                                        chosen = d;
+                                        break;
+                                    }
+                                }
+                            } catch (Exception ignored) {
+                            } finally {
+                                if (prepared != candidateCrop && !prepared.isRecycled()) prepared.recycle();
+                                if (!candidateCrop.isRecycled()) candidateCrop.recycle();
+                            }
+                        }
+                    }
+
+                    RectF padded = GuardImageProcessor.expandBox(
+                            chosen.box, image.getWidth(), image.getHeight(), 0.12f, 0.16f);
+                    Bitmap cropBmp = GuardImageProcessor.cropBox(image, padded);
+                    if (cropBmp != null) {
+                        pixelBoxes.add(padded);
+                        normBoxes.add(GuardImageProcessor.toNormalizedBox(
+                                padded, image.getWidth(), image.getHeight()));
+                        resultCrop = cropBmp;
+                    }
+                }
+
+                if (resultCrop != null && !pixelBoxes.isEmpty() && canModifyFiles) {
+                    File output = store.imageFile(draft.id, true);
+                    GuardImageProcessor.saveBitmapJpeg(resultCrop, output, 94);
+                    draft.cropName = output.getName();
+                    draft.plateBoxes = new ArrayList<>(normBoxes);
+                    store.save(draft);
                 }
             } catch (Exception ignored) {
-                // TFLite có thể không tìm thấy góc này, tiếp tục fallback sang OCR toàn ảnh
+                // TFLite có thể bỏ sót góc chụp, tiếp tục fallback sang OCR toàn ảnh
             }
-            RectF resultBox = box;
-            Bitmap resultCrop = plateCrop;
+
+            final Bitmap finalResultCrop = resultCrop;
             activity.runOnUiThread(() -> {
                 if (binding == null || version != aiVersion) return;
-                if (resultBox != null && resultCrop != null) {
-                    if (draft.originalUpload == null && draft.cropUpload == null) {
-                        showSelection(resultBox, image);
+                if (!pixelBoxes.isEmpty() && finalResultCrop != null) {
+                    if (canModifyFiles) {
+                        showSelections(pixelBoxes, image);
                     }
-                    readPlate(resultCrop, version);
+                    binding.cropPreview.setImageBitmap(finalResultCrop);
+                    binding.cropPreview.setVisibility(View.VISIBLE);
+                    binding.cropButton.setText(R.string.guard_review_recrop);
+                    if (currentPlateInput().isEmpty()) {
+                        readPlate(finalResultCrop, version);
+                    } else {
+                        showAutoCropSuccessHint(normBoxes.size());
+                    }
                 } else {
-                    // Fallback: Quét trực tiếp bằng ML Kit OCR trên toàn ảnh
                     readPlateFromFullImage(image, version);
                 }
             });
@@ -279,80 +397,125 @@ public final class GuardReviewFragment extends Fragment {
 
     private void readPlateFromFullImage(Bitmap image, int version) {
         if (binding == null || textReader == null) return;
-        showPlateHint(getString(R.string.guard_review_ai_detecting));
+        if (currentPlateInput().isEmpty()) {
+            showPlateHint(getString(R.string.guard_review_ai_detecting));
+        }
+        final String targetClean = currentPlateInput();
+        final boolean isBatchDraft = draft != null && draft.isBatch;
+        final boolean canModifyFiles = draft != null && draft.originalUpload == null && draft.cropUpload == null;
+
         try {
             textReader.read(image).addOnCompleteListener(task -> {
                 if (binding == null || version != aiVersion) return;
                 if (!task.isSuccessful() || task.getResult() == null) {
-                    showPlateHint(getString(R.string.guard_review_ai_no_box));
+                    if (currentPlateInput().isEmpty()) {
+                        showPlateHint(getString(R.string.guard_review_ai_no_box));
+                    }
                     return;
                 }
-                PlateParser.Result parsed = PlateParser.parse(task.getResult());
-                if (parsed == null) {
-                    showPlateHint(getString(R.string.guard_review_ai_no_box));
+                List<PlateParser.Result> parsedList = PlateParser.parseAll(task.getResult());
+                if (parsedList.isEmpty()) {
+                    if (currentPlateInput().isEmpty()) {
+                        showPlateHint(getString(R.string.guard_review_ai_no_box));
+                    }
                     return;
                 }
+
                 String current = currentPlateInput();
                 if (current.isEmpty() || current.equals(aiPlate)) {
-                    aiPlate = parsed.formattedPlate;
-                    binding.plateInput.setText(parsed.formattedPlate);
-                    showPlateHint(getString(R.string.guard_review_ai_suggestion, parsed.formattedPlate));
+                    String suggested;
+                    if (isBatchDraft && parsedList.size() > 1) {
+                        List<String> plateStrings = new ArrayList<>();
+                        for (PlateParser.Result res : parsedList) {
+                            plateStrings.add(res.formattedPlate);
+                        }
+                        suggested = android.text.TextUtils.join(", ", plateStrings);
+                    } else {
+                        suggested = parsedList.get(0).formattedPlate;
+                    }
+                    aiPlate = suggested;
+                    binding.plateInput.setText(suggested);
+                    showPlateHint(getString(R.string.guard_review_ai_suggestion, suggested));
                 }
-                if (parsed.boundingBox != null && draft.originalUpload == null && draft.cropUpload == null) {
-                    RectF rawBox = new RectF(parsed.boundingBox);
-                    RectF paddedBox = expandBox(rawBox, image.getWidth(), image.getHeight(), 0.15f);
-                    showSelection(paddedBox, image);
-                    io.execute(() -> {
-                        try {
-                            Bitmap crop = cropWithPadding(image, paddedBox);
-                            if (crop != null) {
-                                File output = store.imageFile(draft.id, true);
-                                try (java.io.FileOutputStream stream = new java.io.FileOutputStream(output)) {
-                                    crop.compress(Bitmap.CompressFormat.JPEG, 92, stream);
-                                }
-                                draft.cropName = output.getName();
-                                store.save(draft);
-                                requireActivity().runOnUiThread(() -> {
-                                    if (binding != null) {
-                                        binding.cropPreview.setImageBitmap(crop);
-                                        binding.cropPreview.setVisibility(View.VISIBLE);
-                                    }
-                                });
+
+                if (!canModifyFiles) return;
+
+                List<PlateParser.Result> boxCandidates = new ArrayList<>();
+                if (isBatchDraft) {
+                    for (PlateParser.Result res : parsedList) {
+                        if (res.boundingBox != null) boxCandidates.add(res);
+                    }
+                } else {
+                    PlateParser.Result matched = null;
+                    for (PlateParser.Result res : parsedList) {
+                        if (res.boundingBox == null) continue;
+                        if (matched == null) matched = res;
+                        String clean = res.formattedPlate.toUpperCase(Locale.ROOT)
+                                .replaceAll("[\\s.\\-]", "");
+                        if (!targetClean.isEmpty() && targetClean.equals(clean)) {
+                            matched = res;
+                            break;
+                        }
+                    }
+                    if (matched != null) boxCandidates.add(matched);
+                }
+
+                if (boxCandidates.isEmpty()) return;
+
+                io.execute(() -> {
+                    List<RectF> pixelBoxes = new ArrayList<>();
+                    List<float[]> normBoxes = new ArrayList<>();
+                    List<Bitmap> cropBitmaps = new ArrayList<>();
+                    try {
+                        for (PlateParser.Result res : boxCandidates) {
+                            RectF padded = GuardImageProcessor.expandBox(
+                                    new RectF(res.boundingBox), image.getWidth(), image.getHeight(),
+                                    0.15f, 0.20f);
+                            Bitmap cropBmp = GuardImageProcessor.cropBox(image, padded);
+                            if (cropBmp != null) {
+                                pixelBoxes.add(padded);
+                                normBoxes.add(GuardImageProcessor.toNormalizedBox(
+                                        padded, image.getWidth(), image.getHeight()));
+                                cropBitmaps.add(cropBmp);
                             }
-                        } catch (Exception ignored) { }
-                    });
-                }
+                        }
+                        Bitmap strip = GuardImageProcessor.buildPlateStripBitmap(cropBitmaps);
+                        for (Bitmap b : cropBitmaps) {
+                            if (b != null && !b.isRecycled()) b.recycle();
+                        }
+                        if (strip == null || pixelBoxes.isEmpty()) return;
+
+                        File output = store.imageFile(draft.id, true);
+                        GuardImageProcessor.saveBitmapJpeg(strip, output, 94);
+                        draft.cropName = output.getName();
+                        draft.plateBoxes = new ArrayList<>(normBoxes);
+                        store.save(draft);
+
+                        Activity act = getActivity();
+                        if (act == null) return;
+                        act.runOnUiThread(() -> {
+                            if (binding == null || version != aiVersion) return;
+                            showSelections(pixelBoxes, image);
+                            binding.cropPreview.setImageBitmap(strip);
+                            binding.cropPreview.setVisibility(View.VISIBLE);
+                            binding.cropButton.setText(R.string.guard_review_recrop);
+                            if (!targetClean.isEmpty()) {
+                                showAutoCropSuccessHint(normBoxes.size());
+                            }
+                        });
+                    } catch (Exception ignored) { }
+                });
             });
         } catch (RuntimeException e) {
-            showPlateHint(getString(R.string.guard_review_ai_error));
+            if (currentPlateInput().isEmpty()) {
+                showPlateHint(getString(R.string.guard_review_ai_error));
+            }
         }
     }
 
-    private static RectF expandBox(RectF box, int imgW, int imgH, float fraction) {
-        float padX = box.width() * fraction;
-        float padY = box.height() * fraction;
-        return new RectF(
-                Math.max(0f, box.left - padX),
-                Math.max(0f, box.top - padY),
-                Math.min((float) imgW, box.right + padX),
-                Math.min((float) imgH, box.bottom + padY)
-        );
-    }
-
-    @Nullable
-    private static Bitmap cropWithPadding(Bitmap image, RectF box) {
-        int padX = Math.round(box.width() * 0.1f);
-        int padY = Math.round(box.height() * 0.1f);
-        int left = Math.max(0, (int) box.left - padX);
-        int top = Math.max(0, (int) box.top - padY);
-        int right = Math.min(image.getWidth(), (int) Math.ceil(box.right) + padX);
-        int bottom = Math.min(image.getHeight(), (int) Math.ceil(box.bottom) + padY);
-        if (right <= left || bottom <= top) return null;
-        return Bitmap.createBitmap(image, left, top, right - left, bottom - top);
-    }
-
-    /** Chuyển hộp theo pixel ảnh sang tọa độ chuẩn hóa của khung (ảnh hiển thị fitCenter). */
-    private void showSelection(RectF box, Bitmap image) {
+    /** Chuyển danh sách hộp pixel ảnh sang tọa độ chuẩn hóa của khung (ảnh hiển thị fitCenter). */
+    private void showSelections(List<RectF> boxes, Bitmap image) {
+        if (boxes == null || boxes.isEmpty() || binding == null) return;
         binding.imageFrame.post(() -> {
             if (binding == null) return;
             float frameW = binding.imageFrame.getWidth();
@@ -361,12 +524,24 @@ public final class GuardReviewFragment extends Fragment {
             float scale = Math.min(frameW / image.getWidth(), frameH / image.getHeight());
             float left = (frameW - image.getWidth() * scale) / 2f;
             float top = (frameH - image.getHeight() * scale) / 2f;
-            binding.cropSelection.setNormalizedSelection(new RectF(
-                    (left + box.left * scale) / frameW,
-                    (top + box.top * scale) / frameH,
-                    (left + box.right * scale) / frameW,
-                    (top + box.bottom * scale) / frameH));
+            List<RectF> frameBoxes = new ArrayList<>(boxes.size());
+            for (RectF box : boxes) {
+                frameBoxes.add(new RectF(
+                        (left + box.left * scale) / frameW,
+                        (top + box.top * scale) / frameH,
+                        (left + box.right * scale) / frameW,
+                        (top + box.bottom * scale) / frameH));
+            }
+            binding.cropSelection.setDetectedBoxes(frameBoxes);
         });
+    }
+
+    private void showSelection(RectF box, Bitmap image) {
+        showSelections(Collections.singletonList(box), image);
+    }
+
+    private static float clamp01(float value) {
+        return Math.max(0f, Math.min(1f, value));
     }
 
     private void readPlate(@Nullable Bitmap crop, int version) {
@@ -520,15 +695,19 @@ public final class GuardReviewFragment extends Fragment {
 
         boolean isBatchInput = (draft != null && draft.isBatch) || rawPlate.contains(",");
         String plateToSave;
+        List<String> updatedBatch = new ArrayList<>();
 
         if (isBatchInput) {
             String[] parts = rawPlate.split(",");
             boolean anyInvalid = false;
             for (String p : parts) {
                 String clean = p.replaceAll("[\\s.\\-]", "");
-                if (!clean.isEmpty() && !clean.matches("[A-Z0-9]{4,12}")) {
-                    anyInvalid = true;
-                    break;
+                if (!clean.isEmpty()) {
+                    if (!clean.matches("[A-Z0-9]{5,12}")) {
+                        anyInvalid = true;
+                        break;
+                    }
+                    updatedBatch.add(p.trim());
                 }
             }
             if (anyInvalid || (rawPlate.trim().isEmpty() && note.length() < 5)) {
@@ -538,7 +717,7 @@ public final class GuardReviewFragment extends Fragment {
             plateToSave = rawPlate.trim();
         } else {
             String singleClean = rawPlate.replaceAll("[\\s.\\-]", "");
-            if ((!singleClean.isEmpty() && !singleClean.matches("[A-Z0-9]{4,12}"))
+            if ((!singleClean.isEmpty() && !singleClean.matches("[A-Z0-9]{5,12}"))
                     || (singleClean.isEmpty() && note.length() < 5)) {
                 binding.plateField.setError(getString(R.string.guard_review_plate_error));
                 return;
@@ -560,6 +739,8 @@ public final class GuardReviewFragment extends Fragment {
         if (penaltyText.isEmpty()) penaltyText = "100.000 đ";
         draft.penaltyAmount = penaltyText;
         draft.plate = plateToSave;
+        draft.batchPlates = updatedBatch;
+        draft.isBatch = updatedBatch.size() > 1;
         draft.note = note;
         draft.typeCode = TYPE_CODES.get(selectedTypeIndex);
         int selectedScope = binding.scopeSpinner.getSelectedItemPosition();
@@ -712,16 +893,23 @@ public final class GuardReviewFragment extends Fragment {
         binding.submitProgress.setVisibility(state.loading ? View.VISIBLE : View.GONE);
         binding.submitButton.setEnabled(!state.loading && !state.success);
         binding.backEditButton.setEnabled(!state.loading);
-        binding.submitStatus.setText(state.error ? R.string.guard_review_error
-                : state.success ? R.string.guard_review_success
-                : state.stage == ViolationRepository.Stage.UPLOADING_ORIGINAL
-                    ? R.string.guard_review_upload_original
-                : state.stage == ViolationRepository.Stage.UPLOADING_CROP
-                    ? R.string.guard_review_upload_crop
-                : state.stage == ViolationRepository.Stage.SAVING_RECORD
-                    ? R.string.guard_review_saving
-                : state.stage == ViolationRepository.Stage.CHECKING_ACCESS
-                    ? R.string.guard_review_checking : R.string.guard_review_confirm_text);
+        if (state.error) {
+            if (state.errorMessage != null && !state.errorMessage.isEmpty()) {
+                binding.submitStatus.setText(state.errorMessage);
+            } else {
+                binding.submitStatus.setText(R.string.guard_review_error);
+            }
+        } else {
+            binding.submitStatus.setText(state.success ? R.string.guard_review_success
+                    : state.stage == ViolationRepository.Stage.UPLOADING_ORIGINAL
+                        ? R.string.guard_review_upload_original
+                    : state.stage == ViolationRepository.Stage.UPLOADING_CROP
+                        ? R.string.guard_review_upload_crop
+                    : state.stage == ViolationRepository.Stage.SAVING_RECORD
+                        ? R.string.guard_review_saving
+                    : state.stage == ViolationRepository.Stage.CHECKING_ACCESS
+                        ? R.string.guard_review_checking : R.string.guard_review_confirm_text);
+        }
 
         // Hiển thị Dialog tiến trình (TASK-BACKEND-07)
         if (state.loading) {
@@ -742,6 +930,11 @@ public final class GuardReviewFragment extends Fragment {
 
         // Hiển thị Dialog thành công trước khi chuyển màn hình (TASK-BACKEND-07)
         if (state.success && state.recordId != null) {
+            if (draft.isBatch && draft.batchPlates != null && draft.batchPlates.size() > 1) {
+                Toast.makeText(requireContext(),
+                        "Đã lưu thành công " + draft.batchPlates.size() + " hồ sơ vi phạm lên máy chủ.",
+                        Toast.LENGTH_SHORT).show();
+            }
             DialogSaveSuccessBinding successBinding = DialogSaveSuccessBinding.inflate(getLayoutInflater());
             Dialog successDialog = new MaterialAlertDialogBuilder(requireContext())
                     .setView(successBinding.getRoot())

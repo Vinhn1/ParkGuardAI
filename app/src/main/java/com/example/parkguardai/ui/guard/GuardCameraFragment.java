@@ -36,8 +36,10 @@ import com.example.parkguardai.ai.detection.PlateDetector;
 import com.example.parkguardai.ai.ocr.PlateParser;
 import com.example.parkguardai.ai.ocr.PlateTextReader;
 import com.example.parkguardai.data.datasource.CaptureLocationSource;
+import com.example.parkguardai.data.datasource.GuardImageProcessor;
 import com.example.parkguardai.data.model.DuplicateScanCheckResult;
 import com.google.android.gms.common.api.ResolvableApiException;
+import com.google.android.gms.tasks.Tasks;
 import com.google.firebase.auth.FirebaseAuth;
 import com.google.firebase.auth.FirebaseUser;
 import com.example.parkguardai.data.model.GuardDraft;
@@ -52,13 +54,15 @@ import com.google.android.material.dialog.MaterialAlertDialogBuilder;
 import com.google.common.util.concurrent.ListenableFuture;
 
 import java.io.File;
-import java.io.FileOutputStream;
 import java.io.IOException;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Date;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -100,8 +104,11 @@ public final class GuardCameraFragment extends Fragment {
     private boolean isAnalyzing = false;
     private boolean isAppendScan = false;
 
-    // Lưu danh sách biển số đa xe phát hiện được
+    // Lưu danh sách biển số và vùng cắt đa xe phát hiện được
     private final List<String> multiDetectedPlates = new ArrayList<>();
+    private final List<float[]> currentOriginalPlateBoxes = new ArrayList<>();
+    private final Map<String, float[]> multiPlateNormalizedBoxes = new LinkedHashMap<>();
+    private final Map<String, Bitmap> multiPlateCropBitmaps = new LinkedHashMap<>();
     private String selectedMultiPlate = null;
 
     private final ActivityResultLauncher<String[]> permissionsLauncher = registerForActivityResult(
@@ -333,18 +340,14 @@ public final class GuardCameraFragment extends Fragment {
             binding.btnModeSingle.setTextColor(ContextCompat.getColor(requireContext(), R.color.white));
             binding.btnModeMulti.setBackgroundResource(R.drawable.bg_segmented_inactive);
             binding.btnModeMulti.setTextColor(ContextCompat.getColor(requireContext(), R.color.text_secondary));
-
-            binding.viewfinderSingle.setVisibility(View.VISIBLE);
-            binding.viewfinderMulti.setVisibility(View.GONE);
         } else {
             binding.btnModeMulti.setBackgroundResource(R.drawable.bg_segmented_active);
             binding.btnModeMulti.setTextColor(ContextCompat.getColor(requireContext(), R.color.white));
             binding.btnModeSingle.setBackgroundResource(R.drawable.bg_segmented_inactive);
             binding.btnModeSingle.setTextColor(ContextCompat.getColor(requireContext(), R.color.text_secondary));
-
-            binding.viewfinderSingle.setVisibility(View.GONE);
-            binding.viewfinderMulti.setVisibility(View.VISIBLE);
         }
+        binding.viewfinderSingle.setVisibility(View.GONE);
+        binding.viewfinderMulti.setVisibility(View.GONE);
 
         // Đưa giao diện về trạng thái camera quét mở rộng
         resetToScanner();
@@ -368,7 +371,16 @@ public final class GuardCameraFragment extends Fragment {
         waitingLocationToRecord = false;
         isAnalyzing = false;
         isAppendScan = false;
-        multiDetectedPlates.clear();
+        synchronized (multiDetectedPlates) {
+            multiDetectedPlates.clear();
+        }
+        synchronized (currentOriginalPlateBoxes) {
+            currentOriginalPlateBoxes.clear();
+        }
+        synchronized (multiPlateCropBitmaps) {
+            multiPlateCropBitmaps.clear();
+            multiPlateNormalizedBoxes.clear();
+        }
         if (draftStore != null) {
             currentDraftId = draftStore.newId();
         }
@@ -593,13 +605,22 @@ public final class GuardCameraFragment extends Fragment {
 
     private void processCapturedImageFile(File originalFile, String draftId,
                                           long captureMillis, boolean proceedToViolation) {
+        Bitmap fullBitmap = null;
         try {
-            BitmapFactory.Options opts = new BitmapFactory.Options();
-            opts.inSampleSize = 1; // Giữ độ nét tối đa cho OCR
-            Bitmap fullBitmap = BitmapFactory.decodeFile(originalFile.getAbsolutePath(), opts);
+            fullBitmap = new GuardImageProcessor().loadPreview(originalFile);
             if (fullBitmap == null) {
                 handleScanFailure("Không đọc được tệp ảnh chụp hiện trường.");
                 return;
+            }
+            final boolean appendMode = isAppendScan;
+            synchronized (currentOriginalPlateBoxes) {
+                currentOriginalPlateBoxes.clear();
+            }
+            synchronized (multiPlateCropBitmaps) {
+                multiPlateNormalizedBoxes.clear();
+                if (!appendMode) {
+                    multiPlateCropBitmaps.clear();
+                }
             }
 
             // =========================================================================
@@ -612,74 +633,145 @@ public final class GuardCameraFragment extends Fragment {
             // CHẾ ĐỘ 2: QUÉT NHIỀU XE (MULTI SCAN)
             // =========================================================================
             else {
-                processMultiVehicleScan(fullBitmap, draftId, captureMillis);
+                processMultiVehicleScan(fullBitmap, draftId, appendMode);
             }
 
         } catch (Exception e) {
             handleScanFailure("Lỗi xử lý ảnh: " + e.getMessage());
+        } finally {
+            if (fullBitmap != null && !fullBitmap.isRecycled()) {
+                fullBitmap.recycle();
+            }
         }
     }
 
     /**
-     * Xử lý nhận diện 1 xe: Dùng PlateDetector tìm bounding box, crop ảnh với padding an toàn,
-     * chạy Google ML Kit OCR và trích xuất bằng PlateParser đã hỗ trợ sửa lỗi ký tự và biển 2 dòng.
+     * Đọc OCR cho vùng biển số đã cắt, tự động phóng đại ảnh nhỏ và thử xoay nhẹ nếu biển số nghiêng.
      */
-    private void processSingleVehicleScan(Bitmap fullBitmap, File originalFile, String draftId,
-                                         long captureMillis, boolean proceedToViolation) {
-        RectF plateBox = null;
-        Bitmap cropBitmap = null;
-
-        if (plateDetector != null) {
-            List<PlateDetector.Detection> detections = plateDetector.detect(fullBitmap);
-            if (!detections.isEmpty()) {
-                plateBox = detections.get(0).box;
-                // Thêm padding 15% x, 20% y để không bị cắt xén mất dòng dưới biển số
-                cropBitmap = cropWithPadding(fullBitmap, plateBox, 0.15f, 0.20f);
+    @Nullable
+    private PlateParser.Result readPlateWithEnhancement(@Nullable Bitmap crop) {
+        PlateTextReader reader = textReader;
+        if (crop == null || crop.isRecycled() || reader == null) return null;
+        Bitmap prepared = GuardImageProcessor.prepareForOcr(crop);
+        try {
+            com.google.mlkit.vision.text.Text text = Tasks.await(reader.read(prepared));
+            PlateParser.Result parsed = PlateParser.parse(text);
+            if (parsed != null && !parsed.formattedPlate.isEmpty()) {
+                return parsed;
             }
-        }
-
-        // Lưu ảnh crop vào draft
-        File cropFile = draftStore.imageFile(draftId, true);
-        if (cropBitmap != null) {
-            try (FileOutputStream fos = new FileOutputStream(cropFile)) {
-                cropBitmap.compress(Bitmap.CompressFormat.JPEG, 95, fos);
-            } catch (IOException ignored) { }
-        }
-
-        // Chạy OCR trên ảnh crop trước; nếu không nhận diện được sẽ fallback chạy trên ảnh gốc
-        Bitmap primarySource = cropBitmap != null ? cropBitmap : fullBitmap;
-        final Bitmap fallbackSource = cropBitmap != null ? fullBitmap : null;
-
-        textReader.read(primarySource).addOnCompleteListener(ocrTask -> {
-            String detectedPlate = null;
-            if (ocrTask.isSuccessful() && ocrTask.getResult() != null) {
-                PlateParser.Result parsed = PlateParser.parse(ocrTask.getResult());
-                if (parsed != null && !parsed.formattedPlate.isEmpty()) {
-                    detectedPlate = parsed.formattedPlate;
+            float[] angles = new float[]{-22f, 22f};
+            for (float angle : angles) {
+                Bitmap rotated = GuardImageProcessor.rotateBitmap(prepared, angle);
+                try {
+                    com.google.mlkit.vision.text.Text rotText = Tasks.await(reader.read(rotated));
+                    PlateParser.Result rotParsed = PlateParser.parse(rotText);
+                    if (rotParsed != null && !rotParsed.formattedPlate.isEmpty()) {
+                        return rotParsed;
+                    }
+                } finally {
+                    if (!rotated.isRecycled()) {
+                        rotated.recycle();
+                    }
                 }
             }
-
-            // Nếu ảnh crop chưa đọc được, thử đọc trên ảnh gốc
-            if (detectedPlate == null && fallbackSource != null) {
-                textReader.read(fallbackSource).addOnCompleteListener(fallbackTask -> {
-                    String fallbackPlate = null;
-                    if (fallbackTask.isSuccessful() && fallbackTask.getResult() != null) {
-                        PlateParser.Result parsed = PlateParser.parse(fallbackTask.getResult());
-                        if (parsed != null && !parsed.formattedPlate.isEmpty()) {
-                            fallbackPlate = parsed.formattedPlate;
-                        }
-                    }
-
-                    deliverSingleScanResult(fallbackPlate, draftId, captureMillis, proceedToViolation);
-                });
-            } else {
-                deliverSingleScanResult(detectedPlate, draftId, captureMillis, proceedToViolation);
+        } catch (Exception ignored) {
+        } finally {
+            if (prepared != crop && !prepared.isRecycled()) {
+                prepared.recycle();
             }
-        });
+        }
+        return null;
+    }
+
+    /**
+     * Xử lý nhận diện 1 xe: Dùng PlateDetector tìm tất cả bounding box, thử OCR lần lượt từng vùng
+     * (kèm phóng đại + xoay chống nghiêng), tự động lưu ảnh cắt biển số và tọa độ vào bản nháp.
+     */
+    private void processSingleVehicleScan(Bitmap fullBitmap, File originalFile, String draftId,
+                                          long captureMillis, boolean proceedToViolation) {
+        String detectedPlate = null;
+        File cropFile = draftStore.imageFile(draftId, true);
+        List<PlateDetector.Detection> detections = new ArrayList<>();
+        if (plateDetector != null) {
+            try {
+                detections = plateDetector.detect(fullBitmap);
+            } catch (Exception ignored) { }
+        }
+
+        for (PlateDetector.Detection d : detections) {
+            RectF padded = GuardImageProcessor.expandBox(
+                    d.box, fullBitmap.getWidth(), fullBitmap.getHeight(), 0.12f, 0.16f);
+            Bitmap crop = GuardImageProcessor.cropBox(fullBitmap, padded);
+            if (crop == null) continue;
+            try {
+                PlateParser.Result parsed = readPlateWithEnhancement(crop);
+                if (parsed != null && !parsed.formattedPlate.isEmpty()) {
+                    detectedPlate = parsed.formattedPlate;
+                    try {
+                        GuardImageProcessor.saveBitmapJpeg(crop, cropFile, 95);
+                    } catch (IOException ignored) { }
+                    synchronized (currentOriginalPlateBoxes) {
+                        currentOriginalPlateBoxes.add(GuardImageProcessor.toNormalizedBox(
+                                padded, fullBitmap.getWidth(), fullBitmap.getHeight()));
+                    }
+                    deliverSingleScanResult(detectedPlate, draftId, captureMillis, proceedToViolation);
+                    return;
+                }
+            } finally {
+                if (!crop.isRecycled()) {
+                    crop.recycle();
+                }
+            }
+        }
+
+        // Fallback: chạy ML Kit OCR trực tiếp trên toàn bức ảnh
+        PlateParser.Result fullParsed = null;
+        PlateTextReader reader = textReader;
+        if (reader != null) {
+            try {
+                com.google.mlkit.vision.text.Text fullText = Tasks.await(reader.read(fullBitmap));
+                fullParsed = PlateParser.parse(fullText);
+            } catch (Exception ignored) { }
+        }
+
+        RectF fallbackBox = null;
+        if (fullParsed != null && fullParsed.boundingBox != null) {
+            fallbackBox = GuardImageProcessor.expandBox(
+                    new RectF(fullParsed.boundingBox), fullBitmap.getWidth(), fullBitmap.getHeight(),
+                    0.15f, 0.20f);
+        } else if (!detections.isEmpty()) {
+            fallbackBox = GuardImageProcessor.expandBox(
+                    detections.get(0).box, fullBitmap.getWidth(), fullBitmap.getHeight(),
+                    0.12f, 0.16f);
+        }
+
+        if (fallbackBox != null) {
+            Bitmap crop = GuardImageProcessor.cropBox(fullBitmap, fallbackBox);
+            if (crop != null) {
+                try {
+                    GuardImageProcessor.saveBitmapJpeg(crop, cropFile, 95);
+                    synchronized (currentOriginalPlateBoxes) {
+                        currentOriginalPlateBoxes.add(GuardImageProcessor.toNormalizedBox(
+                                fallbackBox, fullBitmap.getWidth(), fullBitmap.getHeight()));
+                    }
+                } catch (IOException ignored) {
+                } finally {
+                    if (!crop.isRecycled()) {
+                        crop.recycle();
+                    }
+                }
+            }
+        }
+
+        if (fullParsed != null && !fullParsed.formattedPlate.isEmpty()) {
+            detectedPlate = fullParsed.formattedPlate;
+        }
+        deliverSingleScanResult(detectedPlate, draftId, captureMillis, proceedToViolation);
     }
 
     private void deliverSingleScanResult(String detectedPlate, String draftId,
                                          long captureMillis, boolean proceedToViolation) {
+        if (!isAdded()) return;
         requireActivity().runOnUiThread(() -> {
             if (binding == null) return;
             binding.layoutScanningProgress.setVisibility(View.GONE);
@@ -701,85 +793,170 @@ public final class GuardCameraFragment extends Fragment {
     }
 
     /**
-     * Xử lý quét nhiều xe thực tế: Dùng PlateDetector tìm tất cả các biển số trong ảnh.
+     * Xử lý quét nhiều xe thực tế: Tự động phát hiện, cắt và OCR tất cả các biển số trong ảnh,
+     * đồng thời lưu ảnh ghép các biển số và danh sách tọa độ khung để sang màn rà soát.
      */
-    private void processMultiVehicleScan(Bitmap fullBitmap, String draftId, long captureMillis) {
+    private void processMultiVehicleScan(Bitmap fullBitmap, String draftId, boolean appendMode) {
         List<PlateDetector.Detection> detections = new ArrayList<>();
         if (plateDetector != null) {
-            detections = plateDetector.detect(fullBitmap);
+            try {
+                detections = plateDetector.detect(fullBitmap);
+            } catch (Exception ignored) { }
         }
 
-        if (detections.isEmpty()) {
-            // Thử nhận diện OCR trực tiếp trên toàn bức ảnh
-            textReader.read(fullBitmap).addOnCompleteListener(ocrTask -> {
-                String foundPlate = null;
-                if (ocrTask.isSuccessful() && ocrTask.getResult() != null) {
-                    PlateParser.Result parsed = PlateParser.parse(ocrTask.getResult());
-                    if (parsed != null && !parsed.formattedPlate.isEmpty()) {
-                        foundPlate = parsed.formattedPlate;
+        List<String> recognizedPlates = new ArrayList<>();
+        List<Bitmap> fallbackUnreadableCrops = new ArrayList<>();
+
+        for (PlateDetector.Detection d : detections) {
+            RectF padded = GuardImageProcessor.expandBox(
+                    d.box, fullBitmap.getWidth(), fullBitmap.getHeight(), 0.12f, 0.16f);
+            Bitmap crop = GuardImageProcessor.cropBox(fullBitmap, padded);
+            if (crop == null) continue;
+
+            PlateParser.Result parsed = readPlateWithEnhancement(crop);
+            if (parsed != null && !parsed.formattedPlate.isEmpty()) {
+                String plate = parsed.formattedPlate;
+                float[] normBox = GuardImageProcessor.toNormalizedBox(
+                        padded, fullBitmap.getWidth(), fullBitmap.getHeight());
+                if (!recognizedPlates.contains(plate)) {
+                    recognizedPlates.add(plate);
+                }
+                synchronized (currentOriginalPlateBoxes) {
+                    currentOriginalPlateBoxes.add(normBox);
+                }
+                synchronized (multiPlateCropBitmaps) {
+                    multiPlateNormalizedBoxes.put(plate, normBox);
+                    if (!multiPlateCropBitmaps.containsKey(plate)) {
+                        multiPlateCropBitmaps.put(plate, crop);
+                    } else if (!crop.isRecycled()) {
+                        crop.recycle();
                     }
                 }
-
-                final String finalFound = foundPlate;
-                requireActivity().runOnUiThread(() -> {
-                    if (binding == null) return;
-                    binding.layoutScanningProgress.setVisibility(View.GONE);
-                    isAnalyzing = false;
-
-                    if (finalFound != null) {
-                        handleMultiScanRecognitionResult(java.util.Collections.singletonList(finalFound));
-                    } else {
-                        Toast.makeText(requireContext(),
-                                isAppendScan ? "Chưa nhận diện thêm được xe nào. Vui lòng căn chỉnh lại góc hoặc nhập thủ công."
-                                        : "Không tìm thấy biển số xe nào trong khung hình. Vui lòng thử lại.",
-                                Toast.LENGTH_SHORT).show();
-                        if (isAppendScan) {
-                            cancelAppendScan();
-                        }
-                    }
-                });
-            });
-            return;
+            } else {
+                fallbackUnreadableCrops.add(crop);
+            }
         }
 
-        // Với mỗi detection, crop và OCR
-        final List<PlateDetector.Detection> finalDetections = detections;
-        ioExecutor.execute(() -> {
-            List<String> recognizedPlates = new ArrayList<>();
-            for (PlateDetector.Detection d : finalDetections) {
-                Bitmap crop = cropWithPadding(fullBitmap, d.box, 0.15f, 0.20f);
-                if (crop != null) {
-                    try {
-                        com.google.android.gms.tasks.Task<com.google.mlkit.vision.text.Text> task = textReader.read(crop);
-                        com.google.mlkit.vision.text.Text text = com.google.android.gms.tasks.Tasks.await(task);
-                        PlateParser.Result parsed = PlateParser.parse(text);
-                        if (parsed != null && !parsed.formattedPlate.isEmpty()) {
-                            if (!recognizedPlates.contains(parsed.formattedPlate)) {
-                                recognizedPlates.add(parsed.formattedPlate);
+        // Fallback: nếu YOLO chưa đọc ra biển nào, quét trực tiếp toàn ảnh bằng ML Kit parseAll
+        if (recognizedPlates.isEmpty()) {
+            PlateTextReader reader = textReader;
+            if (reader != null) {
+                try {
+                    com.google.mlkit.vision.text.Text fullText = Tasks.await(reader.read(fullBitmap));
+                    List<PlateParser.Result> fullResults = PlateParser.parseAll(fullText);
+                    for (PlateParser.Result res : fullResults) {
+                        if (res.formattedPlate == null || res.formattedPlate.isEmpty()) continue;
+                        String plate = res.formattedPlate;
+                        if (!recognizedPlates.contains(plate)) {
+                            recognizedPlates.add(plate);
+                        }
+                        if (res.boundingBox != null) {
+                            RectF padded = GuardImageProcessor.expandBox(
+                                    new RectF(res.boundingBox), fullBitmap.getWidth(), fullBitmap.getHeight(),
+                                    0.15f, 0.20f);
+                            float[] normBox = GuardImageProcessor.toNormalizedBox(
+                                    padded, fullBitmap.getWidth(), fullBitmap.getHeight());
+                            Bitmap crop = GuardImageProcessor.cropBox(fullBitmap, padded);
+                            synchronized (currentOriginalPlateBoxes) {
+                                currentOriginalPlateBoxes.add(normBox);
+                            }
+                            synchronized (multiPlateCropBitmaps) {
+                                multiPlateNormalizedBoxes.put(plate, normBox);
+                                if (crop != null) {
+                                    if (!multiPlateCropBitmaps.containsKey(plate)) {
+                                        multiPlateCropBitmaps.put(plate, crop);
+                                    } else if (!crop.isRecycled()) {
+                                        crop.recycle();
+                                    }
+                                }
                             }
                         }
-                    } catch (Exception ignored) { }
+                    }
+                } catch (Exception ignored) { }
+            }
+        }
+
+        if (!recognizedPlates.isEmpty()) {
+            List<String> platesForStrip = new ArrayList<>();
+            if (appendMode) {
+                synchronized (multiDetectedPlates) {
+                    platesForStrip.addAll(multiDetectedPlates);
                 }
             }
-
-            requireActivity().runOnUiThread(() -> {
-                if (binding == null) return;
-                binding.layoutScanningProgress.setVisibility(View.GONE);
-                isAnalyzing = false;
-
-                if (!recognizedPlates.isEmpty()) {
-                    handleMultiScanRecognitionResult(recognizedPlates);
-                } else {
-                    Toast.makeText(requireContext(),
-                            isAppendScan ? "Chưa đọc rõ biển số xe thiếu. Vui lòng thử lại hoặc bấm '+ Nhập xe thiếu'."
-                                    : "Phát hiện vùng biển số nhưng chưa đọc được ký tự. Vui lòng đưa máy lại gần hơn.",
-                            Toast.LENGTH_LONG).show();
-                    if (isAppendScan) {
-                        cancelAppendScan();
-                    }
+            for (String p : recognizedPlates) {
+                if (!platesForStrip.contains(p)) {
+                    platesForStrip.add(p);
                 }
-            });
+            }
+            rebuildMultiCropFile(draftId, platesForStrip, null);
+        } else if (!fallbackUnreadableCrops.isEmpty() && !appendMode) {
+            rebuildMultiCropFile(draftId, Collections.emptyList(), fallbackUnreadableCrops);
+        }
+
+        for (Bitmap unused : fallbackUnreadableCrops) {
+            if (unused != null && !unused.isRecycled()) {
+                unused.recycle();
+            }
+        }
+
+        if (!isAdded()) return;
+        final List<String> finalRecognized = recognizedPlates;
+        final boolean hasDetections = !detections.isEmpty();
+        requireActivity().runOnUiThread(() -> {
+            if (binding == null) return;
+            binding.layoutScanningProgress.setVisibility(View.GONE);
+            isAnalyzing = false;
+
+            if (!finalRecognized.isEmpty()) {
+                handleMultiScanRecognitionResult(finalRecognized);
+            } else {
+                String msg;
+                if (hasDetections) {
+                    msg = isAppendScan
+                            ? "Chưa đọc rõ biển số xe thiếu. Vui lòng thử lại hoặc bấm '+ Nhập xe thiếu'."
+                            : "Phát hiện vùng biển số nhưng chưa đọc được ký tự. Vui lòng đưa máy lại gần hơn.";
+                } else {
+                    msg = isAppendScan
+                            ? "Chưa nhận diện thêm được xe nào. Vui lòng căn chỉnh lại góc hoặc nhập thủ công."
+                            : "Không tìm thấy biển số xe nào trong khung hình. Vui lòng thử lại.";
+                }
+                Toast.makeText(requireContext(), msg, Toast.LENGTH_LONG).show();
+                if (isAppendScan) {
+                    cancelAppendScan();
+                }
+            }
         });
+    }
+
+    /** Tạo và lưu dải ảnh cắt biển số cho các xe hiện còn trong danh sách đa xe. */
+    private void rebuildMultiCropFile(@Nullable String draftId, @NonNull List<String> plates,
+                                      @Nullable List<Bitmap> fallbackCrops) {
+        if (draftId == null || draftStore == null) return;
+        List<Bitmap> crops = new ArrayList<>();
+        synchronized (multiPlateCropBitmaps) {
+            for (String plate : plates) {
+                Bitmap b = multiPlateCropBitmaps.get(plate);
+                if (b != null && !b.isRecycled()) {
+                    crops.add(b);
+                }
+            }
+        }
+        if (crops.isEmpty() && fallbackCrops != null) {
+            crops.addAll(fallbackCrops);
+        }
+        if (crops.isEmpty()) return;
+
+        Bitmap strip = GuardImageProcessor.buildPlateStripBitmap(crops);
+        if (strip == null) return;
+        try {
+            File cropFile = draftStore.imageFile(draftId, true);
+            GuardImageProcessor.saveBitmapJpeg(strip, cropFile, 95);
+        } catch (IOException ignored) {
+        } finally {
+            if (!strip.isRecycled()) {
+                strip.recycle();
+            }
+        }
     }
 
     /**
@@ -795,7 +972,9 @@ public final class GuardCameraFragment extends Fragment {
             }
 
             if (!newPlates.isEmpty()) {
-                multiDetectedPlates.addAll(newPlates);
+                synchronized (multiDetectedPlates) {
+                    multiDetectedPlates.addAll(newPlates);
+                }
                 Toast.makeText(requireContext(),
                         "Đã nhận diện thêm " + newPlates.size() + " xe mới! (Tổng: " + multiDetectedPlates.size() + " xe)",
                         Toast.LENGTH_SHORT).show();
@@ -835,12 +1014,10 @@ public final class GuardCameraFragment extends Fragment {
         binding.tvResultPlate.setText(plate);
         binding.btnRecordViolation.setVisibility(View.VISIBLE);
 
-        // Hiển thị thumbnail ảnh cắt nếu có
+        // Hiển thị thumbnail ảnh cắt sắc nét nếu có
         File cropFile = draftStore.imageFile(draftId, true);
         if (cropFile.exists()) {
-            BitmapFactory.Options opts = new BitmapFactory.Options();
-            opts.inSampleSize = 2;
-            Bitmap cropBm = BitmapFactory.decodeFile(cropFile.getAbsolutePath(), opts);
+            Bitmap cropBm = BitmapFactory.decodeFile(cropFile.getAbsolutePath());
             if (cropBm != null) {
                 binding.ivResultThumbnail.setImageBitmap(cropBm);
             }
@@ -868,9 +1045,11 @@ public final class GuardCameraFragment extends Fragment {
         binding.resultCard.setVisibility(View.GONE);
         binding.resultCardMulti.setVisibility(View.VISIBLE);
 
-        if (plates != multiDetectedPlates) {
-            multiDetectedPlates.clear();
-            multiDetectedPlates.addAll(plates);
+        synchronized (multiDetectedPlates) {
+            if (plates != multiDetectedPlates) {
+                multiDetectedPlates.clear();
+                multiDetectedPlates.addAll(plates);
+            }
         }
 
         binding.layoutMultiVehicleItemsContainer.removeAllViews();
@@ -893,11 +1072,21 @@ public final class GuardCameraFragment extends Fragment {
 
             // Nút xóa xe khỏi danh sách vi phạm
             itemBinding.btnItemRemove.setOnClickListener(v -> {
-                multiDetectedPlates.remove(index);
+                String removed;
+                synchronized (multiDetectedPlates) {
+                    removed = multiDetectedPlates.remove(index);
+                }
+                synchronized (multiPlateCropBitmaps) {
+                    multiPlateCropBitmaps.remove(removed);
+                    multiPlateNormalizedBoxes.remove(removed);
+                }
                 if (multiDetectedPlates.isEmpty()) {
                     resetToScanner();
                 } else {
-                    showMultiScanResults(new ArrayList<>(multiDetectedPlates));
+                    List<String> remaining = new ArrayList<>(multiDetectedPlates);
+                    String activeDraftId = currentDraftId;
+                    ioExecutor.execute(() -> rebuildMultiCropFile(activeDraftId, remaining, null));
+                    showMultiScanResults(remaining);
                 }
             });
 
@@ -1150,6 +1339,19 @@ public final class GuardCameraFragment extends Fragment {
         if (cropFile.exists()) {
             draft.cropName = cropFile.getName();
         }
+        synchronized (multiPlateCropBitmaps) {
+            for (String p : plates) {
+                float[] box = multiPlateNormalizedBoxes.get(p);
+                if (box != null) {
+                    draft.plateBoxes.add(box);
+                }
+            }
+        }
+        if (draft.plateBoxes.isEmpty()) {
+            synchronized (currentOriginalPlateBoxes) {
+                draft.plateBoxes.addAll(currentOriginalPlateBoxes);
+            }
+        }
 
         draft.latitude = lastLocationResult.latitude;
         draft.longitude = lastLocationResult.longitude;
@@ -1241,6 +1443,9 @@ public final class GuardCameraFragment extends Fragment {
         if (cropFile.exists()) {
             draft.cropName = cropFile.getName();
         }
+        synchronized (currentOriginalPlateBoxes) {
+            draft.plateBoxes.addAll(currentOriginalPlateBoxes);
+        }
 
         draft.latitude = lastLocationResult.latitude;
         draft.longitude = lastLocationResult.longitude;
@@ -1263,18 +1468,6 @@ public final class GuardCameraFragment extends Fragment {
             NavHostFragment.findNavController(this)
                     .navigate(R.id.guardReviewFragment, args);
         }
-    }
-
-    @Nullable
-    private static Bitmap cropWithPadding(Bitmap image, RectF box, float padFactorX, float padFactorY) {
-        int padX = Math.round(box.width() * padFactorX);
-        int padY = Math.round(box.height() * padFactorY);
-        int left = Math.max(0, (int) box.left - padX);
-        int top = Math.max(0, (int) box.top - padY);
-        int right = Math.min(image.getWidth(), (int) Math.ceil(box.right) + padX);
-        int bottom = Math.min(image.getHeight(), (int) Math.ceil(box.bottom) + padY);
-        if (right <= left || bottom <= top) return null;
-        return Bitmap.createBitmap(image, left, top, right - left, bottom - top);
     }
 
     @Override
@@ -1306,6 +1499,13 @@ public final class GuardCameraFragment extends Fragment {
         if (textReader != null) {
             textReader.close();
             textReader = null;
+        }
+        synchronized (currentOriginalPlateBoxes) {
+            currentOriginalPlateBoxes.clear();
+        }
+        synchronized (multiPlateCropBitmaps) {
+            multiPlateCropBitmaps.clear();
+            multiPlateNormalizedBoxes.clear();
         }
         binding = null;
         super.onDestroyView();

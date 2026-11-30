@@ -24,13 +24,22 @@ public final class GuardDraftStore {
 
     public GuardDraftStore(Context context) {
         directory = new File(context.getNoBackupFilesDir(), "guard_drafts");
+        ensureDirectory();
     }
 
     public String newId() { return UUID.randomUUID().toString(); }
 
     public File imageFile(String id, boolean crop) {
         requireId(id);
+        ensureDirectory();
         return new File(directory, id + (crop ? "_crop.jpg" : "_original.jpg"));
+    }
+
+    /** Đảm bảo thư mục lưu ảnh nháp tồn tại trước khi CameraX ghi file tạm. */
+    private void ensureDirectory() {
+        if (!directory.exists()) {
+            directory.mkdirs();
+        }
     }
 
     public synchronized void save(GuardDraft draft) throws IOException {
@@ -56,6 +65,20 @@ public final class GuardDraftStore {
                     platesArr.put(p);
                 }
                 json.put("batchPlates", platesArr);
+            }
+            if (draft.plateBoxes != null && !draft.plateBoxes.isEmpty()) {
+                org.json.JSONArray boxesArr = new org.json.JSONArray();
+                for (float[] box : draft.plateBoxes) {
+                    if (box != null && box.length >= 4) {
+                        org.json.JSONArray coords = new org.json.JSONArray();
+                        coords.put(box[0]);
+                        coords.put(box[1]);
+                        coords.put(box[2]);
+                        coords.put(box[3]);
+                        boxesArr.put(coords);
+                    }
+                }
+                json.put("plateBoxes", boxesArr);
             }
             json.put("typeCode", draft.typeCode);
             json.put("note", draft.note);
@@ -99,6 +122,20 @@ public final class GuardDraftStore {
                 org.json.JSONArray platesArr = json.getJSONArray("batchPlates");
                 for (int i = 0; i < platesArr.length(); i++) {
                     draft.batchPlates.add(platesArr.getString(i));
+                }
+            }
+            if (json.has("plateBoxes")) {
+                org.json.JSONArray boxesArr = json.getJSONArray("plateBoxes");
+                for (int i = 0; i < boxesArr.length(); i++) {
+                    org.json.JSONArray coords = boxesArr.optJSONArray(i);
+                    if (coords != null && coords.length() >= 4) {
+                        draft.plateBoxes.add(new float[]{
+                                (float) coords.getDouble(0),
+                                (float) coords.getDouble(1),
+                                (float) coords.getDouble(2),
+                                (float) coords.getDouble(3)
+                        });
+                    }
                 }
             }
             draft.typeCode = json.optString("typeCode");

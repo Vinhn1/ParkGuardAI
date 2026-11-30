@@ -152,7 +152,7 @@ public class AdminUserDetailFragment extends Fragment {
 
         if (vehicles == null || vehicles.isEmpty()) {
             TextView empty = new TextView(requireContext());
-            empty.setText("Sinh viên chưa gửi thông tin phương tiện hoặc hình ảnh giấy tờ.");
+            empty.setText("Sinh viên chưa gửi thông tin phương tiện hoặc hình ảnh xe.");
             empty.setTextColor(ContextCompat.getColor(requireContext(), R.color.text_muted));
             empty.setTextSize(13f);
             empty.setPadding(0, Math.round(8 * d), 0, Math.round(4 * d));
@@ -233,7 +233,7 @@ public class AdminUserDetailFragment extends Fragment {
                 vehicleBox.addView(tvDate);
             }
 
-            // Hàng 2 khung hình ảnh: Ảnh cà vẹt & Ảnh xe/biển số
+            // Khung hình ảnh xe và biển số
             LinearLayout photosRow = new LinearLayout(requireContext());
             photosRow.setOrientation(LinearLayout.HORIZONTAL);
             photosRow.setBaselineAligned(false);
@@ -242,21 +242,18 @@ public class AdminUserDetailFragment extends Fragment {
             rowParams.topMargin = Math.round(12 * d);
             photosRow.setLayoutParams(rowParams);
 
-            photosRow.addView(buildPhotoCard("Ảnh giấy tờ (Cà vẹt)", v.registrationCardUrl, true));
-            photosRow.addView(buildPhotoCard("Ảnh xe & Biển số", v.vehiclePhotoUrl, false));
+            photosRow.addView(buildPhotoCard("Ảnh xe & Biển số", v.vehiclePhotoUrl));
 
             vehicleBox.addView(photosRow);
             binding.studentVehiclesContainer.addView(vehicleBox);
         }
     }
 
-    private View buildPhotoCard(String title, @Nullable String imageUrl, boolean isLeft) {
+    private View buildPhotoCard(String title, @Nullable String imageUrl) {
         float d = getResources().getDisplayMetrics().density;
 
         MaterialCardView card = new MaterialCardView(requireContext());
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        if (isLeft) lp.setMarginEnd(Math.round(5 * d));
-        else lp.setMarginStart(Math.round(5 * d));
         card.setLayoutParams(lp);
         card.setRadius(14 * d);
         card.setCardElevation(0f);
@@ -478,7 +475,7 @@ public class AdminUserDetailFragment extends Fragment {
             binding.cardStudentVehicles.setVisibility(View.VISIBLE);
             binding.cardPermissionsNote.setVisibility(View.VISIBLE);
             binding.tvPermissionsTitle.setText("Hướng dẫn thẩm định hồ sơ");
-            binding.tvPermissionsDesc.setText("Vui lòng đối chiếu họ tên, MSSV, biển số và ảnh giấy tờ sinh viên cung cấp ở trên. Khi phê duyệt, tài khoản sinh viên cùng phương tiện đang chờ duyệt sẽ được kích hoạt đồng thời.");
+            binding.tvPermissionsDesc.setText("Vui lòng đối chiếu họ tên, MSSV, biển số và ảnh phương tiện sinh viên cung cấp ở trên. Khi phê duyệt, tài khoản sinh viên cùng phương tiện đang chờ duyệt sẽ được kích hoạt đồng thời.");
 
             binding.btnEditGuard.setVisibility(View.GONE);
             binding.btnDeleteAccount.setText("Xóa vĩnh viễn hồ sơ sinh viên");
@@ -562,7 +559,7 @@ public class AdminUserDetailFragment extends Fragment {
         if (currentUser == null) return;
         float d = getResources().getDisplayMetrics().density;
         EditText reasonInput = new EditText(requireContext());
-        reasonInput.setHint("Nhập lý do từ chối (vd: ảnh cà vẹt mờ, sai biển số...)");
+        reasonInput.setHint("Nhập lý do từ chối (vd: ảnh xe mờ, sai biển số...)");
         reasonInput.setTextSize(14f);
         int pad = Math.round(18 * d);
         FrameLayout wrapper = new FrameLayout(requireContext());
@@ -576,7 +573,7 @@ public class AdminUserDetailFragment extends Fragment {
                 .setPositiveButton("Từ chối", (dialog, which) -> {
                     String reason = reasonInput.getText() != null && !reasonInput.getText().toString().trim().isEmpty()
                             ? reasonInput.getText().toString().trim()
-                            : "Thông tin hồ sơ hoặc hình ảnh giấy tờ chưa trùng khớp";
+                            : "Thông tin hồ sơ hoặc hình ảnh phương tiện chưa trùng khớp";
                     adminRepository.rejectStudentAccount(currentUser.getUid(), reason).addOnSuccessListener(ok -> {
                         if (binding == null || !isAdded()) return;
                         currentUser.setStatus("REJECTED");

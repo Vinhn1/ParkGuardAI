@@ -13,11 +13,18 @@ import androidx.fragment.app.Fragment;
 import androidx.navigation.fragment.NavHostFragment;
 
 import com.example.parkguardai.R;
+import com.example.parkguardai.data.model.GuardDraft;
 import com.example.parkguardai.data.model.ViolationRecord;
+import com.example.parkguardai.data.repository.GuardDraftStore;
 import com.example.parkguardai.data.repository.GuardRepository;
 import com.example.parkguardai.databinding.FragmentGuardHistoryBinding;
+import com.example.parkguardai.databinding.ItemGuardDraftBinding;
 import com.example.parkguardai.databinding.ItemGuardHistoryRecordBinding;
+import com.google.android.material.dialog.MaterialAlertDialogBuilder;
+import com.google.firebase.auth.FirebaseAuth;
+import com.google.firebase.auth.FirebaseUser;
 
+import java.io.IOException;
 import java.text.DateFormat;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
@@ -38,6 +45,7 @@ public class GuardHistoryFragment extends Fragment {
 
     private FragmentGuardHistoryBinding binding;
     private GuardRepository repository;
+    private GuardDraftStore draftStore;
     private final List<ViolationRecord> allRecords = new ArrayList<>();
     private int currentTabIndex = TAB_TODAY;
 
@@ -69,6 +77,7 @@ public class GuardHistoryFragment extends Fragment {
         super.onViewCreated(view, savedInstanceState);
 
         repository = GuardRepository.getInstance(requireContext());
+        draftStore = new GuardDraftStore(requireContext());
 
         // Liên kết Bottom Navigation Bar (Tab Lịch sử)
         GuardNavigation.bind(this, binding.guardBottomNav, R.id.guardHistoryFragment);
@@ -83,6 +92,7 @@ public class GuardHistoryFragment extends Fragment {
         // Nút làm mới dữ liệu thủ công
         binding.btnRefreshHistory.setOnClickListener(v -> {
             binding.layoutHistoryLoading.setVisibility(View.VISIBLE);
+            loadAndRenderLocalDrafts();
             repository.notifyViolationsUpdated();
             Toast.makeText(requireContext(), "Đã đồng bộ dữ liệu hồ sơ mới nhất", Toast.LENGTH_SHORT).show();
         });
@@ -99,12 +109,123 @@ public class GuardHistoryFragment extends Fragment {
         binding.tabYesterday.setOnClickListener(v -> selectTab(TAB_YESTERDAY));
         binding.tab7Days.setOnClickListener(v -> selectTab(TAB_7DAYS));
 
-        // Khởi tạo trạng thái ban đầu
+        // Khởi tạo trạng thái ban đầu và hiển thị các bản nháp chưa gửi (nếu có)
         selectTab(TAB_TODAY);
+        loadAndRenderLocalDrafts();
 
         // Hiển thị loading và đăng ký nhận dữ liệu Realtime
         binding.layoutHistoryLoading.setVisibility(View.VISIBLE);
         repository.addViolationListener(realtimeListener);
+    }
+
+    @Override
+    public void onResume() {
+        super.onResume();
+        loadAndRenderLocalDrafts();
+    }
+
+    /**
+     * Tải và hiển thị danh sách bản nháp chưa gửi lưu trên thiết bị để bảo vệ tiếp tục gửi hoặc xóa.
+     */
+    private void loadAndRenderLocalDrafts() {
+        if (binding == null || draftStore == null) return;
+        FirebaseUser user = FirebaseAuth.getInstance().getCurrentUser();
+        if (user == null) {
+            binding.layoutDraftsSection.setVisibility(View.GONE);
+            return;
+        }
+        final String uid = user.getUid();
+        List<GuardDraft> drafts = draftStore.list(uid);
+        List<GuardDraft> unsent = new ArrayList<>();
+        for (GuardDraft d : drafts) {
+            if (!d.sent) {
+                unsent.add(d);
+            }
+        }
+        if (unsent.isEmpty()) {
+            binding.layoutDraftItems.removeAllViews();
+            binding.layoutDraftsSection.setVisibility(View.GONE);
+            return;
+        }
+
+        binding.layoutDraftsSection.setVisibility(View.VISIBLE);
+        binding.tvDraftsSectionTitle.setText(getString(R.string.guard_drafts_section_title, unsent.size()));
+        binding.btnDeleteAllDrafts.setOnClickListener(v ->
+                new MaterialAlertDialogBuilder(requireContext())
+                        .setTitle(R.string.guard_drafts_delete_all)
+                        .setMessage(getString(R.string.guard_drafts_delete_all_confirm, unsent.size()))
+                        .setPositiveButton(R.string.action_delete, (dialog, which) -> {
+                            boolean allDeleted = true;
+                            for (GuardDraft item : unsent) {
+                                try {
+                                    if (!draftStore.delete(item.id, uid)) {
+                                        allDeleted = false;
+                                    }
+                                } catch (IOException e) {
+                                    allDeleted = false;
+                                }
+                            }
+                            Toast.makeText(requireContext(),
+                                    allDeleted ? R.string.guard_draft_deleted : R.string.guard_draft_delete_failed,
+                                    Toast.LENGTH_SHORT).show();
+                            loadAndRenderLocalDrafts();
+                        })
+                        .setNegativeButton(R.string.action_cancel, null)
+                        .show());
+
+        binding.layoutDraftItems.removeAllViews();
+        LayoutInflater inflater = LayoutInflater.from(requireContext());
+        SimpleDateFormat fmt = new SimpleDateFormat("HH:mm - dd/MM/yyyy", new Locale("vi", "VN"));
+        for (GuardDraft d : unsent) {
+            ItemGuardDraftBinding item = ItemGuardDraftBinding.inflate(
+                    inflater, binding.layoutDraftItems, false);
+            String plateLabel = (d.plate != null && !d.plate.trim().isEmpty())
+                    ? d.plate.trim() : getString(R.string.guard_notice_plate_unknown);
+            item.tvDraftPlate.setText(plateLabel);
+
+            StringBuilder meta = new StringBuilder();
+            meta.append(fmt.format(new Date(d.capturedAtMillis)));
+            if (d.scopeId != null && !d.scopeId.isEmpty()) {
+                meta.append(" • ").append(d.scopeId);
+            }
+            if (d.isBatch && d.batchPlates != null && d.batchPlates.size() > 1) {
+                meta.append(" • Hàng loạt ").append(d.batchPlates.size()).append(" xe");
+            }
+            item.tvDraftMeta.setText(meta.toString());
+
+            View.OnClickListener openListener = v -> {
+                Bundle args = new Bundle();
+                args.putString("draftId", d.id);
+                try {
+                    NavHostFragment.findNavController(GuardHistoryFragment.this)
+                            .navigate(R.id.guardReviewFragment, args);
+                } catch (Exception ignored) { }
+            };
+            item.cardDraft.setOnClickListener(openListener);
+            item.btnOpenDraft.setOnClickListener(openListener);
+
+            item.btnDeleteDraft.setOnClickListener(v ->
+                    new MaterialAlertDialogBuilder(requireContext())
+                            .setTitle(R.string.guard_draft_delete)
+                            .setMessage(R.string.guard_draft_delete_confirm)
+                            .setPositiveButton(R.string.action_delete, (dialog, which) -> {
+                                try {
+                                    boolean ok = draftStore.delete(d.id, uid);
+                                    Toast.makeText(requireContext(),
+                                            ok ? R.string.guard_draft_deleted : R.string.guard_draft_delete_failed,
+                                            Toast.LENGTH_SHORT).show();
+                                } catch (IOException e) {
+                                    Toast.makeText(requireContext(),
+                                            R.string.guard_draft_delete_failed,
+                                            Toast.LENGTH_SHORT).show();
+                                }
+                                loadAndRenderLocalDrafts();
+                            })
+                            .setNegativeButton(R.string.action_cancel, null)
+                            .show());
+
+            binding.layoutDraftItems.addView(item.getRoot());
+        }
     }
 
     private void selectTab(int tabIndex) {
